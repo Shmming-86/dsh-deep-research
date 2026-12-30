@@ -1,0 +1,74 @@
+{
+  "name": "@shmming/dsh-java-vue-skill",
+  "version": "0.5.0",
+  "description": "Java + Vue full-stack skill pack for DeepSeek Harness 0.4: automatic tech-stack detection, legacy-code audit, DDD-first refactoring, Git commit cadence, naming standards, module/directory structure, and backend/frontend playbooks.",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "dsh-skill",
+    "java",
+    "spring-boot",
+    "vue",
+    "fullstack",
+    "ddd",
+    "code-audit",
+    "refactoring",
+    "git",
+    "conventional-commits",
+    "code-review",
+    "naming-conventions",
+    "checkstyle",
+    "eslint",
+    "module-structure",
+    "architecture"
+  ],
+  "author": "shmming",
+  "license": "MIT",
+  "type": "module",
+  "icon": "./icon.svg",
+  "main": "./src/index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "assets",
+    "types",
+    "locale",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": "^0.4.0-rc.2"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "detect": "node scripts/stack-detect.mjs",
+    "audit": "node scripts/audit-scan.mjs",
+    "git-check": "node scripts/git-check.mjs",
+    "naming-check": "node scripts/naming-check.mjs",
+    "module-check": "node scripts/module-check.mjs"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

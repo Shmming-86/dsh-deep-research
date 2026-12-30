@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Java + Vue full-stack skills",
+    "description": "Adds eleven Java/Vue full-stack skills for stack detection, legacy-code audit, DDD refactoring, review, backend/frontend guidance, Git, naming, and module rules. Load a skill with the skill tool (for example java-vue or java-vue-audit). Scanners are read-only and static; verify runtime facts and review findings before acting."
+  }
+}

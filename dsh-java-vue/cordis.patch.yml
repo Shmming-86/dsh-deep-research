@@ -1,0 +1,8 @@
+# Profile bundle patch for @shmming/dsh-java-vue-skill.
+# Listing the package in a profile's dsh.profile.bundles inserts this single
+# root row. The plugin only requires `skills`, which the shipped web and
+# headless compositions provide at the root, so no preset-scoped insertion is
+# needed.
+- insert:
+    - id: java-vue-skill
+      name: '@shmming/dsh-java-vue-skill'

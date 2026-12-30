@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Java + Vue 全栈技能包",
+    "description": "提供 11 个 Java/Vue 全栈技能：技术栈识别、存量代码审计、DDD 重构、评审、前后端开发、Git、命名与模块规范。通过 skill 工具加载技能（如 java-vue 或 java-vue-audit）。扫描器只读且基于静态分析；执行前请核实运行时事实并复核发现。"
+  }
+}

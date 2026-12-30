@@ -1,0 +1,24 @@
+# Demo fixture only. The credentials below are fake placeholders; they are intentionally
+# hardcoded so the audit scanner has something to report (JV012).
+server:
+  port: 8080
+  servlet:
+    context-path: /api
+
+spring:
+  datasource:
+    url: jdbc:mysql://legacy-db.internal:3306/acme_legacy?useSSL=false&characterEncoding=utf8
+    username: acme_legacy
+    password: LegacyDemo_Passw0rd_2023
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: false
+
+logging:
+  level:
+    com.acme.legacy: debug
