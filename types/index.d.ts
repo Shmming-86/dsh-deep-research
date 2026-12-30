@@ -1,5 +1,5 @@
 /**
- * Type declarations for @shmming/dsh-deep-research.
+ * Type declarations for @shmming/dsh-deep-research (DSH 0.4.0-rc.2).
  *
  * The plugin is plain ESM; this file describes its Cordis plugin surface for
  * editors and TypeScript consumers. Runtime behavior is owned by `src/index.js`.

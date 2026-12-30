@@ -1,16 +1,22 @@
 /**
- * dsh-deep-research — Deep Research orchestrator extension for DeepSeek Harness 0.2.1.
+ * dsh-deep-research — Deep Research orchestrator extension for DeepSeek Harness 0.4.
  *
  * A REAL plugin (not a skill): registers one model-facing tool, `deep_research`,
  * that runs an adaptive deep-research loop. Ported from the reference project
  * `omdsh-dev/dsh-deep-research`, which targeted an older DSH API
- * (`ctx.workflows` + a workflow script). On DSH 0.2.1-rc.3 the workflow engine is
- * `ctx.workflowEngine` and the shipped `web` composition mounts it only inside
- * agent-preset delegation groups (`isolate: { workflowEngine: true }`), so a
- * root-level plugin cannot depend on it. This port therefore orchestrates on the
- * official subagent seam (`ctx.subagents.startActivation`) — the same seam the
- * workflow engine itself uses — which is provided at the root of both the `web`
- * and `headless` compositions.
+ * (`ctx.workflows` + a workflow script). On DSH 0.4 the workflow engine no longer
+ * exists, so this port orchestrates on the official subagent seam
+ * (`ctx.subagents.startActivation`) — provided at the root of both the `web` and
+ * `headless` compositions.
+ *
+ * DSH 0.4 seam contract (upgrade guide `v0.3.0-rc.4/subagent-results`):
+ *   - `startActivation()` takes a flat spec: `{ provider, label, delivery,
+ *     signal, prompt, parent, agentOptions? }` (no `request` wrapper).
+ *   - `outputSchema` / `SubagentResult.structured` were removed. Structured
+ *     roles (planner, researcher) now return ONE JSON object in the child's
+ *     final assistant text; this plugin extracts that object, validates it
+ *     against the role schema with `validateJsonSchemaValue`, and treats an
+ *     invalid or missing object as a failed child.
  *
  * The pipeline is a LIVE ADAPTIVE LOOP designed from cybernetics + information
  * theory — it is NOT a fixed four-stage prompt chain:
@@ -61,7 +67,7 @@
  */
 
 import z from '@deepseek-ai/schemastery'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'dsh-deep-research'
@@ -91,9 +97,10 @@ export const Config = z.object({
 })
 
 /**
- * Planner structured output (raw JSON Schema — the subagent `outputSchema`
- * subset: object root, `required` as an array of strings, annotation keywords
- * only). Answer space + dimension coverage + sub-questions.
+ * Planner JSON contract. The child returns one JSON object in its final
+ * assistant text (DSH 0.4 removed subagent `outputSchema`); this schema drives
+ * the prompt and validates the parsed object locally with the enforced
+ * JSON Schema subset (object root, `required` arrays, annotation keywords).
  */
 const PLANNER_SCHEMA = {
   type: 'object',
@@ -121,9 +128,10 @@ const PLANNER_SCHEMA = {
 }
 
 /**
- * Researcher structured output: the three-state evidence model (entropy
- * tracking). `confirmed` / `uncertain` / `gaps` make conditional entropy
- * explicit; high-priority gaps drive the next adaptive round.
+ * Researcher JSON contract: the three-state evidence model (entropy tracking),
+ * returned as JSON in the child's final text and validated locally.
+ * `confirmed` / `uncertain` / `gaps` make conditional entropy explicit;
+ * high-priority gaps drive the next adaptive round.
  */
 const RESEARCHER_SCHEMA = {
   type: 'object',
@@ -336,8 +344,10 @@ async function runDeepResearch(ctx, cfg, args, exec) {
     exec.signal?.throwIfAborted?.()
     if (state.started >= state.limit) throw new BudgetExceeded(state.limit)
     state.started += 1
-    // The seam is async: `startActivation` resolves only after the child is
-    // published and cancellable (dsh-subagent types: Promise<SubagentActivation>).
+    // DSH 0.4 activation spec: task fields are flat (`prompt` / `parent` /
+    // `agentOptions`); the 0.2-era `{ request: {...} }` wrapper and `outputSchema`
+    // no longer exist (`dsh-subagent` README + types; upgrade guide
+    // `v0.3.0-rc.4/subagent-results`).
     let activation
     try {
       activation = await ctx.subagents.startActivation({
@@ -345,12 +355,9 @@ async function runDeepResearch(ctx, cfg, args, exec) {
         label,
         delivery: 'caller',
         signal: exec.signal,
-        request: {
-          prompt: [{ type: 'text', text: prompt }],
-          parent,
-          ...(schema !== undefined ? { outputSchema: schema } : {}),
-          ...(model !== undefined ? { agentOptions: { model } } : {}),
-        },
+        prompt: [{ type: 'text', text: prompt }],
+        parent,
+        ...(model !== undefined ? { agentOptions: { model } } : {}),
       })
     } catch (error) {
       if (exec.signal?.aborted) throw abortReason(exec.signal)
@@ -378,20 +385,31 @@ async function runDeepResearch(ctx, cfg, args, exec) {
         result = await activation.result
       } catch (error) {
         if (exec.signal?.aborted) throw abortReason(exec.signal)
-        return { ok: false, error: String(error) }
+        return { ok: false, text: '', stopReason: 'error', error: String(error) }
       }
       const text = Array.isArray(result?.output)
-        ? result.output.filter(block => block?.type === 'text').map(block => block.text).join('')
+        ? result.output.filter(block => block?.type === 'text').map(block => block.text ?? '').join('')
         : ''
-      // A schema-requested child that ends without a structured value produced
-      // no usable result (mirrors the workflow engine's `agent()` -> null rule).
-      const ok = result?.stopReason === 'completed'
-        && (schema === undefined || result.structured !== undefined)
+      const completed = result?.stopReason === 'completed'
+      // Structured roles: parse ONE JSON object from the final assistant text
+      // and validate it against the role schema (DSH 0.4 has no structured
+      // output channel). A schema-requested child that yields nothing usable is
+      // a failed child, so research failures stay isolated per question.
+      let structured
+      let parseError
+      if (completed && schema !== undefined) {
+        const parsed = parseStructuredOutput(text, schema)
+        if (parsed.ok) structured = parsed.value
+        else parseError = parsed.error
+      }
+      const ok = completed && (schema === undefined || structured !== undefined)
       return {
         ok,
-        structured: ok ? result.structured : undefined,
+        structured,
         text,
+        stopReason: result?.stopReason,
         ...(result?.diagnostic !== undefined ? { diagnostic: String(result.diagnostic) } : {}),
+        ...(parseError !== undefined ? { parseError } : {}),
       }
     } finally {
       exec.signal?.removeEventListener?.('abort', onAbort)
@@ -423,7 +441,11 @@ async function runDeepResearch(ctx, cfg, args, exec) {
       throw error
     }
     if (!planned.ok || !planned.structured || !Array.isArray(planned.structured.questions) || planned.structured.questions.length === 0) {
-      throw new Error('deep_research: 规划子代理未返回有效的结构化子问题（可改用 questions 参数直接给出问题清单）')
+      throw new Error(
+        'deep_research: 规划子代理未返回有效的结构化子问题'
+        + failureDetail(planned)
+        + '（可改用 questions 参数直接给出问题清单）',
+      )
     }
     subs = planned.structured.questions
     const dimensions = Array.isArray(planned.structured.dimensions) ? planned.structured.dimensions : []
@@ -498,7 +520,7 @@ async function runDeepResearch(ctx, cfg, args, exec) {
   for (const item of ordered) {
     evidenceParts.push(item.finding?.ok
       ? renderFindings(item.question, item.finding.structured)
-      : `## ${item.question.question}\n\n> 该子问题研究失败（子代理未返回结构化证据${item.finding?.diagnostic ? `：${item.finding.diagnostic}` : ''}）`)
+      : `## ${item.question.question}\n\n> 该子问题研究失败（子代理未返回有效证据${failureDetail(item.finding)}）`)
   }
   for (const question of skippedQuestions) {
     evidenceParts.push(`## ${question.question}\n\n> 该子问题未研究（达到本次运行的子代理上限 maxTotalAgents）`)
@@ -609,7 +631,9 @@ function plannerPrompt(topic, purpose) {
     + '2. 【信息维度】枚举主题空间的信息维度（如：背景与现状、关键技术/机制、主要参与者与生态、数据与规模、趋势与未来、争议与风险、政策与监管、对比分析等，按主题取舍），这是后续覆盖度检查的基准。\n'
     + '3. 【多样性拆解】每个维度至少对应一个子问题（必要多样性定律：子问题集合的多样性必须覆盖主题空间的全部维度，否则必然存在盲区）；每个子问题给出：所属维度、搜索关键词线索（中英文）、验收标准 acceptance（怎样算回答了该子问题）。\n'
     + '4. 【覆盖度假设】列出 coverage_gaps：哪些维度你无法用子问题覆盖、或信息可能极难获取。这些会被后续研究轮实际验证——如果侦察发现信息其实可得，会自动补充研究；如果确实不可得，会作为已验证盲区写入报告。\n\n'
-    + '只输出 JSON，不要输出任何其他文字。'
+    + '最终回复只包含一个 JSON 对象，字段为：{"scope": string, "dimensions": string[], '
+    + '"questions": [{"question": string, "dimension": string, "keywords"?: string, "acceptance"?: string}], '
+    + '"coverage_gaps": string[]}。不要使用 Markdown 代码块，不要调用任何结构化输出工具，不要输出任何其他文字。'
 }
 
 /** Researcher prompt: EIG-driven perception–action loop with a three-state evidence model. */
@@ -640,10 +664,11 @@ function researcherPrompt(context, question) {
     + '来源评估：权威性（政府/学术/行业机构优先）、时效性（优先近 3 年）、可靠性（有引用/数据支撑）。'
     + '可信度分级：A 政府/学术/国际组织；B 行业协会/企业白皮书；C 专业媒体；D 个人博客/自媒体。'
     + '只列你实际访问过的来源。宁可不确认，也不要编造——无法确认的点放进 uncertain 或 gaps。\n\n'
-    + '输出 JSON（不要输出任何其他文字）：'
-    + 'confirmed 数组（每条：claim 结论、source 来源URL、confidence high/medium/low）；'
-    + 'uncertain 数组（point 不确定点、reason 原因）；'
-    + 'gaps 数组（aspect 缺口方面、priority high/medium/low）。'
+    + '最终回复只包含一个 JSON 对象（不要使用 Markdown 代码块，不要调用任何结构化输出工具，不要输出任何其他文字）：'
+    + '{"confirmed": [{"claim": string, "source": string, "confidence": "high"|"medium"|"low"}], '
+    + '"uncertain": [{"point": string, "reason"?: string}], '
+    + '"gaps": [{"aspect": string, "priority": "high"|"medium"|"low"}]}。'
+    + 'confirmed 每条含 claim 结论、source 来源URL、confidence 置信度；uncertain 每条含 point 不确定点、reason 原因；gaps 每条含 aspect 缺口方面、priority 优先级。'
 }
 
 /** Synthesizer prompt: lossy compression that preserves uncertainty (rate–distortion). */
@@ -694,6 +719,137 @@ function renderFindings(question, finding) {
     lines.push('（该子问题未获得任何可确认的证据）')
   }
   return lines.join('\n')
+}
+
+/** Human-readable reason for a failed or unusable child result. */
+function failureDetail(finding) {
+  const parts = []
+  if (typeof finding?.stopReason === 'string' && finding.stopReason !== 'completed') {
+    parts.push(`停止原因：${finding.stopReason}`)
+  }
+  if (finding?.parseError !== undefined) parts.push(`结构化输出无效：${finding.parseError}`)
+  if (finding?.diagnostic !== undefined) parts.push(`诊断：${finding.diagnostic}`)
+  if (finding?.error !== undefined) parts.push(`错误：${finding.error}`)
+  return parts.length > 0 ? `：${parts.join('；')}` : ''
+}
+
+/**
+ * Extract ONE JSON object from a child's final assistant text.
+ *
+ * DSH 0.4 removed `outputSchema`/`structured`; children return JSON as plain
+ * text. Accepts a bare object, a fenced code block (```` ```json ... ``` ````),
+ * or an object embedded in surrounding prose (first balanced `{...}` scan).
+ * @param {string} text - the child's final assistant text.
+ * @returns {Record<string, unknown> | undefined} the parsed object, if any.
+ */
+function extractJsonObject(text) {
+  if (typeof text !== 'string') return undefined
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return undefined
+  const candidates = [trimmed]
+
+  const fences = trimmed.matchAll(/```(?:json|JSON)?\s*([\s\S]*?)```/g)
+  for (const match of fences) candidates.push(match[1].trim())
+
+  for (let start = trimmed.indexOf('{'); start !== -1; start = trimmed.indexOf('{', start + 1)) {
+    const end = matchJsonObjectEnd(trimmed, start)
+    if (end !== -1) candidates.push(trimmed.slice(start, end + 1))
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const value = JSON.parse(candidate)
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  return undefined
+}
+
+/**
+ * Find the matching closing brace of the JSON object starting at `start`.
+ * String literals and escapes are skipped so braces inside strings do not count.
+ * @param {string} text
+ * @param {number} start - index of an opening `{`.
+ * @returns {number} index of the matching `}`, or -1 when unbalanced.
+ */
+function matchJsonObjectEnd(text, start) {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') inString = true
+    else if (char === '{') depth += 1
+    else if (char === '}') {
+      depth -= 1
+      if (depth === 0) return index
+    }
+  }
+  return -1
+}
+
+/**
+ * Parse and validate a structured child result against its JSON schema.
+ * @param {string} text - the child's final assistant text.
+ * @param {object} schema - enforced JSON Schema subset (object root).
+ * @returns {{ ok: true, value: object } | { ok: false, error: string }}
+ */
+function parseStructuredOutput(text, schema) {
+  if (typeof text !== 'string' || text.trim().length === 0) {
+    return { ok: false, error: '最终回复为空，未找到可解析的 JSON 对象' }
+  }
+  // Strict root rule: when the whole reply is itself a JSON document, it must be
+  // a plain object. A top-level array/scalar is rejected outright instead of
+  // letting the embedded-object scan rescue a valid object inside a wrong root.
+  const trimmed = text.trim()
+  let whole
+  let wholeParsed = false
+  try {
+    whole = JSON.parse(trimmed)
+    wholeParsed = true
+  } catch {
+    wholeParsed = false
+  }
+  if (wholeParsed) {
+    if (whole === null || typeof whole !== 'object' || Array.isArray(whole)) {
+      const kind = Array.isArray(whole) ? 'array' : whole === null ? 'null' : typeof whole
+      return { ok: false, error: `JSON 根节点必须是对象（实际为 ${kind}）` }
+    }
+    return validateStructuredObject(whole, schema)
+  }
+  const value = extractJsonObject(trimmed)
+  if (value === undefined) {
+    return { ok: false, error: '最终回复中未找到可解析的 JSON 对象' }
+  }
+  return validateStructuredObject(value, schema)
+}
+
+/**
+ * Validate one parsed top-level object against the enforced JSON Schema subset.
+ * @param {object} value - the parsed JSON object.
+ * @param {object} schema - enforced JSON Schema subset (object root).
+ * @returns {{ ok: true, value: object } | { ok: false, error: string }}
+ */
+function validateStructuredObject(value, schema) {
+  let violations
+  try {
+    violations = validateJsonSchemaValue(schema, value, '')
+  } catch (error) {
+    return { ok: false, error: `schema 校验异常：${String(error)}` }
+  }
+  if (violations.length > 0) {
+    const shown = violations.slice(0, 5).join('; ')
+    return { ok: false, error: `JSON 不符合约定 schema：${shown}${violations.length > 5 ? ` 等 ${violations.length} 项` : ''}` }
+  }
+  return { ok: true, value }
 }
 
 /** Localized confidence/priority label. */

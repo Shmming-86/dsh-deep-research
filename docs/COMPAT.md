@@ -1,5 +1,10 @@
 # Compatibility audit — `@shmming/dsh-deep-research` on DSH 0.2.1-rc.3
 
+> **Historical scope.** This document audits the original DSH 0.2.1-rc.3 release (0.2.x).
+> The plugin has since been migrated to DSH 0.4.0-rc.2 (version 0.3.0: flat subagent activation
+> spec, no `outputSchema`, JSON-in-text structured results); see
+> [COMPAT-0.4.md](COMPAT-0.4.md) for the current audit and [CHANGELOG.md](../CHANGELOG.md).
+
 > Evidence paths: `_ref/` is a local, gitignored snapshot of the upstream project used for verification;
 > `_verify/` holds local verification artifacts. Neither directory is committed to this repository.
 

@@ -3,11 +3,10 @@
 # `dsh.profile.bundles` inserts this one root row; the row loads the plugin by
 # package name from the profile's node_modules (or from a linked checkout).
 #
-# The plugin only requires `tools` and `subagents`, which the shipped `web` and
-# `headless` compositions provide at the root, so no preset-scoped insertion is
-# needed (unlike a `workflowEngine`-based plugin: current DSH mounts its
-# workflow engine inside agent-preset delegation groups with
-# `isolate: { workflowEngine: true }`).
+# The plugin only requires `tools` and `subagents`, which the shipped DSH 0.4
+# `web` and `headless` compositions provide at the root (together with the native
+# tool registry and the default `spawn` subagent provider), so no preset-scoped
+# insertion is needed. DSH 0.3 removed the workflow engine entirely.
 - insert:
     - id: dsh-deep-research
       name: '@shmming/dsh-deep-research'

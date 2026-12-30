@@ -4,7 +4,7 @@
 它注册一个模型可见工具 `deep_research`：按**控制论 + 信息论**设计的研究闭环——答案空间校准、信息维度覆盖、
 信息增益驱动的研究轮次、率失真综合、可选对抗性审查——并通过子代理复用 DSH 内置的 `web_search` / `web_fetch`。
 
-当前目标版本：**DSH 0.2.1-rc.3** · 许可：MIT · 作者：[shmming](https://github.com/Shmming-86)
+当前目标版本：**DSH 0.4.0-rc.2** · 许可：MIT · 作者：[shmming](https://github.com/Shmming-86)
 
 [English](README.md) | [中文](README.zh.md)
 
@@ -21,18 +21,19 @@
 | **原始版权持有者** | `dsh2026`（依据原项目 `LICENSE`） |
 | **原始设计** | 基于当时 DSH workflow 引擎（`ctx.workflows`）的控制论 + 信息论深度研究闭环：规划/研究/综合/审查子代理与三态证据模型 |
 | **本仓库** | <https://github.com/Shmming-86/dsh-deep-research>，由 shmming 维护 |
-| **本版本** | `0.2.0`，目标 DSH `0.2.1-rc.3` |
+| **本版本** | `0.3.0`，目标 DSH `0.4.0-rc.2` |
+| **上一版本** | `0.2.0`，面向 DSH `0.2.1-rc.3` |
 
 本移植依据的快照于 2026-10-29 下载自 `https://github.com/omdsh-dev/dsh-deep-research`；原项目自身 README 的
 安装示例指向 `git+https://github.com/dsh-external/dsh-deep-research.git`，且其 package.json 未声明
 `repository` 字段，因此两个位置指向同一个原始项目。
 
-原始插件在当前 DSH 上无法直接运行：`ctx.workflows` 已不存在（现在是 `ctx.workflowEngine`），
-且官方 `web` 组合把 workflow 引擎隔离在 agent preset 的 delegation group 内
-（`isolate: { workflowEngine: true }`），根级插件注入不到。本移植**保留**了原项目的研究设计、提示词、
-三态证据模型、自适应闭环与配置面，只把执行底座替换为 workflow 引擎内部同款的**官方 subagent seam**
-（`ctx.subagents.startActivation`），因此在 `web` 与 `headless` 的根组合中都能加载；并补齐了测试、
-真实 profile 验证与规范化打包。逐项 API 对照见 [docs/COMPAT.md](docs/COMPAT.md)。
+原始插件在当前 DSH 上无法直接运行：`ctx.workflows` 已被移除（DSH 0.3 移除了 workflow 引擎）。本移植
+**保留**了原项目的研究设计、提示词、三态证据模型、自适应闭环与配置面，改为运行在**官方 subagent seam**
+（`ctx.subagents.startActivation`）之上，并从子代理最终答复文本中解析规划/研究的结构化 JSON 结果
+（DSH 0.4 移除了 subagent `outputSchema`）。因此它在 `web` 与 `headless` 的根组合中都能加载，并补齐了
+测试、真实 profile 验证与规范化打包。逐项 API 对照见 [docs/COMPAT.md](docs/COMPAT.md)（0.2.x 审计）
+与 [docs/COMPAT-0.4.md](docs/COMPAT-0.4.md)（0.4 迁移审计）。
 
 原始作者与设计已注明；移植引入的问题由本项目负责。
 
@@ -45,6 +46,8 @@ apply(ctx, config)
    │    scope（答案空间）+ dimensions（信息维度/必要多样性）+ questions[] + coverage_gaps[]
    ├─ 自适应研究闭环（≤ depth+1 轮，每轮 ≤ maxParallel 并发）
    │    researcher → confirmed[] / uncertain[] / gaps[{aspect, priority}]
+   │    （规划/研究子代理在最终文本中返回单个 JSON 对象；DSH 0.4 已移除 outputSchema，
+   │     由插件提取并按角色 schema 本地校验）
    │    high-priority 缺口成为下一轮问题（边际信息增益 ≈ 0 时停止）
    │    规划声明的盲区会被定向侦察（绝不静默丢弃）
    ├─ 综合：率失真压缩为带引用的最终报告，保留不确定性
@@ -58,7 +61,8 @@ apply(ctx, config)
 
 ## 环境要求
 
-- DSH `0.2.1-rc.2` … `<0.3.0`（已在 `0.2.1-rc.3` 验证）。
+- DSH `^0.4.0-rc.2`（已在 `0.4.0-rc.2` 验证；`0.2.0` 版本面向 DSH `0.2.1-rc.3`）。
+- Node `^24.22.3 || >=26.13.1`（DSH 0.4 运行时要求）。
 - profile 的**根组合**需提供 `tools` 与 `subagents`（官方 `web`、`headless` 模板满足）；
   未提供 `subagents` 的 profile 会保持该行 pending。
 
@@ -130,14 +134,14 @@ dsh-deep-research/
 ├── assets/icon.svg       # 插件图标（manifest `icon`）
 ├── test/                 # 离线 node --test 套件（真实 defineTool + 脚本化 async seam）
 ├── scripts/verify-profile.mjs  # 真实 DSH profile 组合/加载验证
-├── docs/                 # CONTRACT.md、COMPAT.md、VERIFICATION.md
+├── docs/                 # CONTRACT.md、COMPAT.md、COMPAT-0.4.md、VERIFICATION.md
 ├── CHANGELOG.md
 └── LICENSE
 ```
 
 ## 符合的 DSH 插件规范
 
-本包遵循 DSH `0.2.1-rc.3` 官方包使用的约定：
+本包遵循 DSH `0.4.0-rc.2` 官方包使用的约定：
 
 - **清单**：`engines.dsh` 声明兼容的 DSH 版本；`dsh.manifestVersion: 1` 与 `dsh.bundle.patch` 声明
   loader 集成；`exports` 覆盖 `.`、`./cordis.patch.yml`、`./locale/*.json`、`./icon`；`files`
@@ -153,21 +157,22 @@ dsh-deep-research/
 全部验证离线完成（不调用模型、不联网、不修改 `~/.dsh`）：
 
 ```bash
-npm test                  # node --test test/  → 20/20 PASS
+npm test                  # node --test test/  → 33/33 PASS
 npm run verify:profile    # 真实 DSH profile    → 9/9 PASS
 ```
 
-- **单元/契约测试**（`test/`）：用安装版真实 `defineTool` 编译工具定义并校验注册；显式问题清单路径；
-  自适应 gap 闭环；规划 + 盲区侦察；并发高水位；预算核算；两条取消路径；错误隔离；参数/配置校验；
-  配置透传。
-- **真实 profile 验证**（`scripts/verify-profile.mjs`）：一次性 `DSH_HOME` + 官方 `web` 模板；
-  `--dump-config` 显示 bundle patch 插入**恰好一行**；`--dump-config-schema` 真实 import 并投影
+- **单元/契约测试**（`test/`）：用安装版 DSH 0.4 的真实 `defineTool`/`validateJsonSchemaValue` 编译校验；
+  扁平 subagent 激活 spec（无 `request`/`outputSchema`）；JSON 文本提取（裸对象、代码块、正文包裹、
+  花括号/转义、严格对象根）；schema 非法与未 `completed` 的子代理；显式问题清单路径；自适应 gap 闭环；
+  规划 + 盲区侦察；并发高水位；预算核算；两条取消路径；错误隔离；参数/配置校验；配置透传。
+- **真实 profile 验证**（`scripts/verify-profile.mjs`）：针对运行中的 DSH `0.4.0-rc.2`
+  （`DSH_BIN`/PATH + `DSH_INSTALL_DIR`）；一次性 `DSH_HOME` + 官方 `web` 模板；
+  `--dump-config` 显示 bundle patch 插入**恰好一行**（通过兼容性检查、未被拒绝）；`--dump-config-schema` 真实 import 并投影
   Config schema；`dsh web` 启动冒烟；故意非法配置的激活对照 + 一次性插桩副本证明 `apply()` 真实执行、
   `deep_research` 已注册；官方 `readPluginMeta` 解析 en/zh 显示元数据与图标；`npm pack --dry-run`
-  确认 14 文件发布面；并已走通真实 `dsh plugin add link:` 安装路径。
-- **独立 API 审计**（[docs/COMPAT.md](docs/COMPAT.md)）：代码审计 OK 36 / RISK 11（1 项已关闭）/
-  BUG 1（发现、修复、复验）；规范化打包审计 55 项 → OK 50 / RISK 5 / BUG 0，唯一必须修复项
-  （原项目 MIT 版权声明）已修复关闭。
+  确认 15 文件发布面；并已走通真实 `dsh plugin add link:` 安装路径。
+- **独立 API 审计**：0.2.1-rc.3 版本审计（[docs/COMPAT.md](docs/COMPAT.md)）与 0.4.0-rc.2 迁移审计
+  （[docs/COMPAT-0.4.md](docs/COMPAT-0.4.md)）；计数见对应文档。
 - 完整报告：[docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
 ## 开发
@@ -179,8 +184,8 @@ npm run verify:profile    # profile 级验证（工作区内 _verify/ scratch DS
 
 `test/` 与 `scripts/` 属于仓库 checkout：它们有意不进入 npm 发布包（`files` 白名单），请从 git clone 运行。
 
-需要 Node `>= 22.19`（或 `>= 24`），无构建步骤；profile 验证需要本机 `dsh` 与已安装的
-`@deepseek-ai/*` 包，且不会修改 `~/.dsh`。
+需要 Node `^24.22.3`（或 `>= 26.13.1`，与 DSH 0.4 一致），无构建步骤；profile 验证从 `DSH_BIN`/PATH
+解析正在运行的 `dsh`、从 `DSH_INSTALL_DIR` 解析安装目录，且不会修改 `~/.dsh`。
 
 ## 许可
 

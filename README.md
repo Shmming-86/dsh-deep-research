@@ -6,7 +6,7 @@ cybernetics and information theory — answer-space calibration, dimension cover
 driven research rounds, rate–distortion synthesis, and an optional adversarial review — reusing DSH's
 built-in `web_search` / `web_fetch` tools through subagents.
 
-Current target: **DSH 0.2.1-rc.3** · License: MIT · Author: [shmming](https://github.com/Shmming-86)
+Current target: **DSH 0.4.0-rc.2** · License: MIT · Author: [shmming](https://github.com/Shmming-86)
 
 [English](README.md) | [中文](README.zh.md)
 
@@ -23,21 +23,22 @@ This project is a **port and continuation of an existing DSH plugin**:
 | **Original copyright holder** | `dsh2026` (per the original `LICENSE`) |
 | **Original design** | cybernetics + information-theory deep-research loop on the then-current DSH workflow engine (`ctx.workflows`), with planner/researcher/synthesizer/reviewer subagents and three-state evidence |
 | **This repository** | <https://github.com/Shmming-86/dsh-deep-research> — maintained by shmming |
-| **This version** | `0.2.0`, targeting DSH `0.2.1-rc.3` |
+| **This version** | `0.3.0`, targeting DSH `0.4.0-rc.2` |
+| **Previous version** | `0.2.0`, for DSH `0.2.1-rc.3` |
 
 The snapshot used for this port was downloaded from `https://github.com/omdsh-dev/dsh-deep-research` on
 2026-10-29. The original project's own README installs it from
 `git+https://github.com/dsh-external/dsh-deep-research.git`, and its package.json declares no
 `repository` field, so both locations identify the original project.
 
-The original plugin cannot run on current DSH unchanged: `ctx.workflows` no longer exists (the service
-is `ctx.workflowEngine`), and the shipped `web` profile mounts the workflow engine only inside agent-preset
-delegation groups (`isolate: { workflowEngine: true }`), so a root-level plugin cannot inject it.
-This port keeps the original research design, prompts, evidence model, adaptive loop, and configuration
-surface, but replaces the execution substrate with the **official subagent seam**
-(`ctx.subagents.startActivation`) that the workflow engine itself uses, so the plugin now loads in the
-root composition of both `web` and `headless` profiles. It also adds a test suite, real-profile
-verification, and formal packaging. Details: [docs/COMPAT.md](docs/COMPAT.md).
+The original plugin cannot run on current DSH unchanged: `ctx.workflows` was removed (DSH 0.3 removed the
+workflow engine altogether). This port keeps the original research design, prompts, evidence model,
+adaptive loop, and configuration surface, but runs on the **official subagent seam**
+(`ctx.subagents.startActivation`) and reads structured planner/researcher results from the child's final
+assistant text (DSH 0.4 removed subagent `outputSchema`). It works in the root composition of both `web`
+and `headless` profiles, and adds a test suite, real-profile verification, and formal packaging.
+Details: [docs/COMPAT.md](docs/COMPAT.md) (0.2.x audit) and [docs/COMPAT-0.4.md](docs/COMPAT-0.4.md)
+(0.4 migration audit).
 
 Upstream authors and design are credited; all bugs introduced by the port are ours.
 
@@ -50,6 +51,8 @@ apply(ctx, config)
    │    scope (answer space) + dimensions (requisite variety) + questions[] + coverage_gaps[]
    ├─ adaptive research loop (≤ depth+1 rounds, ≤ maxParallel children per round)
    │    researcher → confirmed[] / uncertain[] / gaps[{aspect, priority}]
+   │    (planner/researcher return one JSON object in their final text; the plugin extracts and
+   │     validates it against the role schema, since DSH 0.4 removed subagent outputSchema)
    │    high-priority gaps become next-round questions (stops when marginal information gain ≈ 0)
    │    declared blind spots get one reconnaissance attempt (never silently dropped)
    ├─ synthesis: lossy compression into a cited report that preserves uncertainty
@@ -63,7 +66,8 @@ apply(ctx, config)
 
 ## Requirements
 
-- DSH `0.2.1-rc.2` … `<0.3.0` (verified on `0.2.1-rc.3`).
+- DSH `^0.4.0-rc.2` (verified on `0.4.0-rc.2`; `0.2.0` of this plugin remains the DSH `0.2.1-rc.3` release).
+- Node `^24.22.3 || >=26.13.1` (the DSH 0.4 runtime requirement).
 - A profile whose **root** composition provides `tools` and `subagents`; the shipped `web` and `headless`
   templates do. Profiles without `subagents` keep the row pending.
 
@@ -135,14 +139,14 @@ dsh-deep-research/
 ├── assets/icon.svg       # plugin icon (manifest `icon`)
 ├── test/                 # offline `node --test` suite (real defineTool + scripted async seam)
 ├── scripts/verify-profile.mjs  # real DSH profile composition/load verification
-├── docs/                 # CONTRACT.md, COMPAT.md, VERIFICATION.md
+├── docs/                 # CONTRACT.md, COMPAT.md, COMPAT-0.4.md, VERIFICATION.md
 ├── CHANGELOG.md
 └── LICENSE
 ```
 
 ## DSH plugin packaging conventions
 
-This package follows the conventions the installed DSH `0.2.1-rc.3` packages use:
+This package follows the conventions the installed DSH `0.4.0-rc.2` packages use:
 
 - **Manifest**: `engines.dsh` declares the compatible DSH range; `dsh.manifestVersion: 1` and
   `dsh.bundle.patch` declare the loader integration; `exports` covers `.`, `./cordis.patch.yml`,
@@ -160,23 +164,28 @@ This package follows the conventions the installed DSH `0.2.1-rc.3` packages use
 All verification is offline (no model API calls, no network, `~/.dsh` untouched):
 
 ```bash
-npm test                  # node --test test/  → 20/20 PASS
+npm test                  # node --test test/  → 33/33 PASS
 npm run verify:profile    # real DSH profile    → 9/9 PASS
 ```
 
 - **Unit/contract tests** (`test/`): registration and schema compilation with the installed real
-  `defineTool`; explicit-question path; adaptive gap loop; planner + blind-spot recon; concurrency
-  high-water; budget accounting; two cancellation paths; error isolation; validation; config forwarding.
-- **Real-profile verification** (`scripts/verify-profile.mjs`): scratch `DSH_HOME` using the shipped
-  `web` template; `--dump-config` shows exactly one active row inserted by the bundle patch;
+  DSH 0.4 `defineTool`/`validateJsonSchemaValue`; flat subagent activation specs (no `request`/
+  `outputSchema`); JSON-in-text extraction (bare, fenced, prose-wrapped, braces/escapes, strict
+  object root); schema-invalid and non-`completed` children; explicit-question path; adaptive gap
+  loop; planner + blind-spot recon; concurrency high-water; budget accounting; two cancellation
+  paths; error isolation; validation; config forwarding.
+- **Real-profile verification** (`scripts/verify-profile.mjs`): runs against the live DSH
+  `0.4.0-rc.2` (`DSH_BIN`/PATH + `DSH_INSTALL_DIR`); scratch `DSH_HOME` using the shipped `web`
+  template; `--dump-config` shows exactly one active row inserted by the bundle patch (accepted by
+  the compatibility check, not denied);
   `--dump-config-schema` imports the module and projects its Config schema; `dsh web` boot smoke;
   an intentional-invalid-config control and an instrumented throwaway copy prove `apply()` runs and
   `deep_research` is registered at boot; the official `readPluginMeta` resolves the en/zh display
-  metadata and icon; `npm pack --dry-run` confirms the 14-file publish surface, and a real
+  metadata and icon; `npm pack --dry-run` confirms the 15-file publish surface, and a real
   `dsh plugin add link:` install was exercised end to end.
-- **Independent API audit** ([docs/COMPAT.md](docs/COMPAT.md)): code audit OK 36 / RISK 11
-  (1 closed) / BUG 1 (found, fixed, re-verified); packaging audit (55 findings) OK 50 / RISK 5 /
-  BUG 0 — the one must-fix licensing finding (upstream MIT notice) is fixed and closed.
+- **Independent API audits**: the 0.2.1-rc.3 release audit ([docs/COMPAT.md](docs/COMPAT.md)) and the
+  0.4.0-rc.2 migration audit ([docs/COMPAT-0.4.md](docs/COMPAT-0.4.md)); counts are recorded in
+  those documents.
 - Full report: [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 ## Development
@@ -189,8 +198,9 @@ npm run verify:profile    # profile-level verification (scratch DSH_HOME under _
 `test/` and `scripts/` belong to the repository checkout: they are intentionally not part of the
 published npm tarball (`files` whitelist), so run them from a git clone.
 
-Node `>= 22.19` (or `>= 24`); no build step. The verification script needs a local `dsh` binary and the
-installed `@deepseek-ai/*` packages; it never modifies `~/.dsh`.
+Node `^24.22.3` (or `>= 26.13.1`), matching DSH 0.4; no build step. The verification script resolves the
+running `dsh` binary from `DSH_BIN`/PATH and the installation from `DSH_INSTALL_DIR`; it never modifies
+`~/.dsh`.
 
 ## License
 

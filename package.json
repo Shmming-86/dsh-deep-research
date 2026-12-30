@@ -1,7 +1,7 @@
 {
   "name": "@shmming/dsh-deep-research",
-  "version": "0.2.0",
-  "description": "Deep Research orchestrator for DeepSeek Harness: an adaptive cybernetics/information-theory deep_research tool built on the official subagent seam, reusing built-in web_search/web_fetch. Ported from @dsh-external/dsh-deep-research for DSH 0.2.1-rc.3.",
+  "version": "0.3.0",
+  "description": "Deep Research orchestrator for DeepSeek Harness 0.4: an adaptive cybernetics/information-theory deep_research tool built on the official subagent seam, reusing built-in web_search/web_fetch. Ported from @dsh-external/dsh-deep-research.",
   "keywords": [
     "deepseek",
     "deepseek-harness",
@@ -51,8 +51,8 @@
     "docs"
   ],
   "engines": {
-    "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.1-rc.2 <0.3.0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.4.0-rc.2"
   },
   "scripts": {
     "test": "node --test test/",
@@ -60,10 +60,10 @@
     "verify": "node --test test/ && node scripts/verify-profile.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.0.5",
-    "@deepseek-ai/dsh-subagent": ">=0.2.1-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.2 <0.3.0",
-    "@deepseek-ai/schemastery": "^3.18.0"
+    "@deepseek-ai/cordis": "~4.3.0",
+    "@deepseek-ai/dsh-subagent": ">=0.4.0-rc.2 <0.5.0",
+    "@deepseek-ai/dsh-tools": ">=0.4.0-rc.2 <0.5.0",
+    "@deepseek-ai/schemastery": "^3.21.0"
   },
   "publishConfig": {
     "access": "public"

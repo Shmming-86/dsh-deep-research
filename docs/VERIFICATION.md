@@ -1,226 +1,200 @@
-# 验证报告 — `@shmming/dsh-deep-research`（DSH 0.2.1-rc.3）
+# 验证报告 — `@shmming/dsh-deep-research`（DSH 0.4.0-rc.2）
 
-本报告汇总对插件 `@shmming/dsh-deep-research`（本目录）的全部验证。命令中的 `<repo>` 指本仓库根目录
-（本次验证时位于 `/data/code/dsh-plugin`；`_verify/` 为本地生成的验证产物，已 gitignore、不随包发布）。
+本报告汇总对插件 `@shmming/dsh-deep-research`（本目录）针对 **DSH 0.4.0-rc.2** 的验证。
+所有自动化验证**不消耗模型 API 配额**、不访问网络、不修改 `~/.dsh`（真实 profile 只读；live
+重载验证见 §3.2 的说明）；profile 级验证使用工作区内的 scratch `DSH_HOME`。
 
-全部验证**不消耗
-模型 API 配额**、不访问网络、不修改 `~/.dsh`（真实 profile 只读）；profile 级验证使用工作区内的
-一次性 `DSH_HOME`。
-
-- 验证对象：`src/index.js` 735 行，sha256
-  `bc29cbb15381c73d19103ec0ee5c5c2fd8306454a8433543b5a0001272ac63ae`
-  （= 已审计的 rev D；规范化改名时只在 `@module` 文档行把 `@dsh-external` 改为 `@shmming`，
-  逐行回退该行可逐字节还原 rev D 的 `d789c4b7c27ffc43ea832d4269b60b1fb4800837ff7c6fd84dab1e49f5461506`，
-  逻辑零改动）
-- 包身份：`@shmming/dsh-deep-research@0.2.0`，author `shmming`，
+- 验证对象：`src/index.js` 891 行，sha256
+  `4f2f7241dc439dd92a3ec3f7d25cacb4405d512bc1c85fa7d8f11d6ffa9f347d`
+- 包身份：`@shmming/dsh-deep-research@0.3.0`，author `shmming`，
   repository `https://github.com/Shmming-86/dsh-deep-research`
-- 运行时：`dsh 0.2.1-rc.3`（`/usr/lib/node_modules/@deepseek-ai/dsh/`），Node `v24.20.0`
-- 结论：**通过** — 单元/契约测试 20/20；真实 DSH profile 验证 **9/9**；规范化打包/安装验证通过；
-  独立 API 审计 OK 36 / RISK 11（1 项已关闭，其余为已记录限制）/ BUG 1（已修复并复验）；
-  规范化打包审计 55 项 → **OK 50 / RISK 5 / BUG 0**（许可证归属问题 BUG-P1 已修复关闭）；
-  验证过程中发现并修复了 2 个真实实现 bug。
+- 兼容声明：`engines.dsh: "^0.4.0-rc.2"`，`engines.node: "^24.22.3 || >=26.13.1"`，
+  peer 依赖 `@deepseek-ai/cordis ~4.3.0`、`@deepseek-ai/dsh-tools`/`dsh-subagent`
+  `>=0.4.0-rc.2 <0.5.0`、`@deepseek-ai/schemastery ^3.21.0`
+- 运行时：`dsh 0.4.0-rc.2`（`$DSH_INSTALL_DIR=/root/.npm/_npx/b86ed90107c62dab/node_modules/@deepseek-ai/dsh`），
+  Node `v26.15.1`；已安装 peer：`dsh-tools`/`dsh-subagent` 0.4.0-rc.2、`schemastery` 3.21.0、`cordis` 4.3.0。
+  旧安装 `/usr/lib/node_modules/@deepseek-ai/dsh`（0.2.1-rc.3）仍存在，但验证脚本检测并**拒绝**使用它。
+- 结论：**通过** — 单元/契约测试 **34/34**；真实 DSH profile 验证 **9/9**；真实
+  `dsh plugin add link:` 安装在 0.4 上通过并启动；运行中的 Web GUI 已热重载并注入
+  `deep_research` 工具（同时可见同工作区 `dsh-java-vue` 的 11 个技能）；独立迁移审计
+  **69 项 → OK 56 / RISK 13 / BUG 0**。
 
 ## 0. 证据层级
 
 | 层级 | 证明了什么 | 命令 | 结果 |
 |---|---|---|---|
-| L1 单元/契约 | 插件逻辑、工具 schema 编译、自适应闭环、预算、取消、错误隔离、配置校验（真实 `defineTool` + 脚本化 async subagent seam） | `node --test test/` | **20/20 PASS**，多次连续运行一致（~250 ms） |
-| L2 真实 profile 组合 | 包清单/`dsh.bundle.patch`/行插入/模块 import/Config schema 投影/真实 `dsh web` 启动/apply 执行与注册/显示元数据/发布面 | `node scripts/verify-profile.mjs` | **9/9 PASS** |
-| L3 规范化打包与安装 | `author`/`repository`/`engines`/`manifestVersion`/`locale`/`icon`/`types`/`files` 是否符合 DSH 约定，以及 `dsh plugin add` 真实安装路径 | `dsh plugin add link:` + `npm pack --dry-run` + 官方 `readPluginMeta` | **PASS**（详见 §3） |
-| L4 独立 API 审计 | 参考项目 API → 当前 0.2.1-rc.3 的逐项映射、`src/index.js` 逐行对照 `.d.ts`、残留风险 | 见 [COMPAT.md](COMPAT.md) | OK 36 / RISK 11 / BUG 1（已关闭）+ 打包符合性 §6 |
+| L1 单元/契约 | 0.4 扁平 subagent spec、JSON-in-text 提取与 schema 校验、预算/取消/错误隔离、配置校验（真实 0.4 `defineTool` + `validateJsonSchemaValue` + 脚本化 async seam） | `node --test test/` | **34/34 PASS**，多次运行一致（~300 ms） |
+| L2 真实 profile 组合 | 清单/`dsh.bundle.patch`/行插入/兼容性准入/模块 import/Config schema 投影/`dsh web` 启动/apply 与注册/显示元数据/发布面 | `node scripts/verify-profile.mjs` | **9/9 PASS**（连续两轮） |
+| L3 真实安装与运行 | `dsh plugin add link:` 在 0.4 上成功；pnpm 安装副本启动；当前 Web GUI 重新组合后 `deep_research` 工具与技能目录生效 | 见 §3 | **PASS** |
+| L4 独立迁移审计 | 0.2.1-rc.3 → 0.4.0-rc.2 的升级指南覆盖、API 映射、逐行审查、残留风险 | [COMPAT-0.4.md](COMPAT-0.4.md) | OK 56 / RISK 13 / BUG 0（无开放 BUG） |
 
-## 1. L1 — 单元/契约测试（20/20）
+## 1. L1 — 单元/契约测试（34/34）
 
 ```bash
-cd <repo>
-npm test                         # = node --test test/；exit 0, tests 20, pass 20, fail 0（~250ms）
+cd /data/code/dsh-plugin
+npm test                         # = node --test test/；exit 0, tests 34, pass 34, fail 0（~300ms）
 node --test --test-reporter=spec test/   # 逐项名称与耗时
 ```
 
-测试**使用安装版 `@deepseek-ai/dsh-tools` 的真实 `defineTool`** 编译工具定义（不是模拟编译器），
-子代理由脚本化的 **async** `ctx.subagents.startActivation` 假实现提供（含 1ms 发布延迟，锁定
-"seam 是 Promise"这一契约）。覆盖：
+测试编译/校验**运行中安装**的 0.4 包（`DSH_INSTALL_ROOT` > `DSH_INSTALL_DIR` > PATH 上的 `dsh`
+解析出的 0.4 安装 > 旧 `/usr/lib` 兜底），子代理由 **async** 的 0.4 形状假 seam 提供
+（扁平 spec；返回 `{ childId, name, messageId?, result, dispose }`；`result = { output, stopReason, diagnostic? }`）。
+覆盖：
 
-- 注册与导出（`name`/`inject`/`Config`/`apply`）、参数与输出 schema 编译/校验、render 投影
-- 显式 `questions` 路径（跳过规划、每问题一个 researcher、综合）
-- 自适应闭环：high-priority `gaps` 自动派发下一轮；跨轮去重；轮次上限
-- 规划路径：`PLANNER_SCHEMA` + `coverage_gaps` → 盲区侦察子问题；答案空间写入报告
-- `maxParallel` 并发高水位；`maxTotalAgents` 预算/不超发/`completed+failed+skipped === subquestions`
-- 取消：运行中 abort、发布中 abort 两条路径（都 dispose 且以 abort reason 拒绝，无 unhandled rejection）
-- 失败隔离（单问题失败仍出报告；规划失败报错；schema 请求但无 structured 视为失败）
-- 参数/配置校验（空 topic、depth 0/4、maxParallel 0/-1/1.5、maxTotalAgents 0/-2）
-- 配置透传（`childProvider`、角色模型、reviewer 回退到 synthesizer）
+- 注册与导出；`defineTool` 编译参数/输出 schema；`validateJsonSchemaValue` 校验；render 投影
+- 扁平激活 spec：**不含** `request` / `outputSchema`；`prompt`/`parent`/`signal`/`agentOptions` 顶层；
+  `agentOptions.model` 透传与 reviewer 回退
+- JSON-in-text 提取：裸对象、pretty、` ```json ` 围栏、无语言围栏、正文包裹、围栏嵌在正文、
+  字符串/转义引号中的花括号（诱饵花括号）；**严格根规则**：整条回复是 JSON 时根必须是对象
+  （顶层数组/`null`/字符串/数字/布尔一律拒绝，`[{"confirmed":...}]` 不再被内部对象“救回”）
+- schema 非法（researcher 缺 `source` → 该问题失败且隔离；planner 缺 `coverage_gaps` → 调用拒绝并带原因）；
+  planner 返回零问题
+- 非 `completed` 停止原因（`max-tokens` / `refusal`）即使文本是合法 JSON 也判失败/拒绝
+- 提示词要求单个 JSON 对象与 schema 字段；无 structured-output 工具指令
+- 显式 `questions` 路径、自适应 gap 闭环、规划 + 盲区侦察、`maxParallel` 高水位、
+  `maxTotalAgents` 预算/`skipped`、两条取消路径（运行中、发布中）、错误隔离、参数/配置校验
+- 辅助：`link-deps` 解析优先级/幂等/缺失时报出所有候选；假 seam 的旧字段守卫
 
 ## 2. L2 — 真实 DSH profile 验证（9/9 PASS）
 
 ```bash
-npm run verify:profile   # = node scripts/verify-profile.mjs；exit 0；报告：_verify/profile-report.{md,json}
+npm run verify:profile   # = node scripts/verify-profile.mjs；exit 0
+# 报告：_verify/profile-report.md / .json
 ```
 
-一次性 scratch home：`_verify/home`（工作区内部；真实 `~/.dsh` 未触碰）。9 项检查：
+脚本从 `DSH_BIN`/PATH 解析 `dsh`、从 `DSH_INSTALL_DIR` 解析安装目录，拒绝旧 0.2.x 安装；
+使用一次性 `_verify/home`（工作区内部）。9 项检查：
 
 | # | 检查 | 结果 | 关键证据 |
 |---|---|---|---|
-| 1 | 前置条件（运行时/清单/patch 行身份/模块导出） | PASS | dsh 0.2.1-rc.3；包 `@shmming/dsh-deep-research@0.2.0`；`inject=[tools,subagents]`；`engines.dsh=">=0.2.1-rc.2 <0.3.0"` |
-| 2 | 从官方 web 模板初始化 scratch profile | PASS | `_verify/home/profiles/dr`，bundles = dsh-base + dsh-web-app |
+| 1 | 前置条件（运行时/安装/reader 版本一致；清单/patch 行/导出） | PASS | dsh 0.4.0-rc.2；`@shmming/dsh-deep-research@0.3.0`；`inject=[tools,subagents]`；`engines.dsh="^0.4.0-rc.2"`；旧 `/usr/lib`（0.2.1-rc.3）被识别且未使用 |
+| 2 | 从官方 web 模板初始化 scratch profile | PASS | `_verify/home/profiles/dr`（bundles = dsh-base + dsh-web-app） |
 | 3 | 安装（symlink + bundle manifest，无 pnpm/网络） | PASS | profile `node_modules/@shmming/dsh-deep-research -> <repo>`；bundles 追加；`link:` 依赖登记 |
-| 4 | `--dump-config` 组合结果 | PASS | 根级**恰好一行** `id: dsh-deep-research`（未 disabled）；`workflow-ptc`/`tool-web` 仍在；根行数 192 vs 初始化 191（多出的正是 bundle patch 插入的本插件行） |
-| 5 | `--dump-config-schema` 真实 import 并投影 Config | PASS | entry `/191 status=schema`；7 个 Config 字段全部投影；默认值 `spawn/4/32`。说明：0.2.1-rc.3 的 schema dump 在**未改动的 web 模板**上本就 exit 1（4 条上游 `/187-/190` 诊断）；本插件运行与基线逐字节一致，无插件归因错误 |
-| 6a | `dsh web` 启动冒烟 | PASS | 401 auth fence → `?token=` 303 → 认证后 `/` 200（37.9KB）；存活；**无任何 loader 诊断指向本插件**；SIGTERM 优雅退出（<100ms） |
-| 6b | 激活对照（故意非法配置） | PASS | `--patch` 注入 `maxParallel: 0` 后启动日志出现 `dsh: warning: 1 entry did not activate` + `dsh-deep-research (@shmming/dsh-deep-research): Error: dsh-deep-research: maxParallel must be a positive integer`（来自 `src/index.js` apply/resolveSettings）→ **证明 apply 在真实 boot 中被执行** |
-| 6c | 真实 boot 下的 apply/注册（一次性插桩副本） | PASS | 见 §2.1 trace：模块被 import、`inject` 满足、schemastery 默认值生效、`ctx.tools.get('deep_research')` 可取到已注册工具；交付物 sha256 在插桩前后一致 |
-| 7 | 插件显示元数据 + 发布面（新增） | PASS | 官方 `readPluginMeta` 解析出 `title {en:"Deep Research", zh:"深度研究"}`、en/zh description 与 `locale/*.json` 完全一致、icon data URL 解码为 758 字节的 `assets/icon.svg`；4/4 资源解析且都在包根内；`npm pack` 发布面 14 文件、必需 11/11、无 `node_modules/_verify/_ref/test/scripts`；`dsh.manifestVersion=1`、`engines.dsh` 接受 0.2.1-rc.3、patch 行名 = 包名 |
+| 4 | `--dump-config` 组合与兼容性准入 | PASS | 根级**恰好一行** `id: dsh-deep-research`（未 disabled、无准入拒绝诊断）；DSH 0.4 基础行 `tool-web`、`subagent`、`subagent-spawn-in-process`、`skill`、`tool-skill`、`tools`、`tool-registry-native` 仍在；`workflow-*` 行已不存在（DSH 0.3 移除）；根行 240 vs 初始化 239。负向探针：把副本改为 `engines.dsh ^0.5.0` 时 loader 打印 `skipping profile bundle ... incompatible with dsh 0.4.0-rc.2` 且无该行 |
+| 5 | `--dump-config-schema` 真实 import 并投影 Config | PASS | entry `/239 status=schema`、`configRef=#/$defs/config124`；7 个 Config 字段；默认值 `spawn/4/32`。说明：0.4.0-rc.2 的 schema dump 在**未改动 web 模板**上本就 exit 1（11 条上游诊断，含 `/233–/238` 的 6 条 `unrecognized Loader tree carrier`）；本插件运行与基线诊断逐字节一致，无插件归因错误 |
+| 6a | `dsh web` 启动冒烟 | PASS | 监听 3098（~1.2s）；401 auth fence → `?token=` 303 → 认证后 `/` 200（50313 B）；无任何 loader/准入诊断指向本插件；SIGTERM 退出 0 |
+| 6b | 激活对照（故意非法配置） | PASS | `--patch` 注入 `maxParallel: 0`：`dsh: warning: 1 entry did not activate` + `dsh-deep-research (@shmming/dsh-deep-research): Error: dsh-deep-research: maxParallel must be a positive integer` + `src/index.js` 栈 → 证明模块被 import 且 apply 在真实 boot 执行 |
+| 6c | 真实 boot 下的 apply/注册（插桩副本） | PASS | 见 §2.1 trace：0.4 `dsh-tools` 的 `defineTool` 编译通过，`ctx.tools.get('deep_research')` 解析出参数 `[topic,purpose,questions,depth,synthesize,review]`（required `[topic]`）、输出 `[ok,report,review,rounds,subquestions,completed,failed,skipped]`（required `[ok,report]`）、`execute`/`output.render` 为函数；交付物 sha 前后一致 |
+| 7 | 插件显示元数据 + 发布面 | PASS | 官方 `readPluginMeta`（安装派生的 `dsh-app-boot@0.4.0-rc.2`）：title `{en:"Deep Research", zh:"深度研究"}`、en/zh description 与 `locale/*.json` 一致、icon data URL 解码为 758 字节 `assets/icon.svg`；4/4 资源解析且在包根内；`npm pack` 发布面 **15 文件**（必需 11/11 + 4 docs：`COMPAT-0.4.md`、`COMPAT.md`、`CONTRACT.md`、`VERIFICATION.md`；无 `node_modules/_verify/_ref/test/scripts/dsh-java-vue/...`）；`dsh.manifestVersion=1`；`engines.dsh` 接受 0.4.0-rc.2；`engines.node` 接受 v26.15.1；patch 行名 = 包名 |
 
 ### 2.1 真实 boot 的 apply/注册 trace（一次性插桩副本，非交付物）
 
-`_verify/instrumented-trace.jsonl`：
+`_verify/instrumented-trace.jsonl`（0.4 运行）：
 
 ```json
-{"event":"apply","tools":"object","subagents":"object","config":{"childProvider":"spawn","maxParallel":4,"maxTotalAgents":32},"ts":1793271364237}
-{"event":"registered","tool":"deep_research","hasOutputSchema":true,"ts":1793271364238}
+{"event":"apply","tools":"object","subagents":"object","config":{"childProvider":"spawn","maxParallel":4,"maxTotalAgents":32}}
+{"event":"registered","tool":"deep_research","hasOutputSchema":true,"definition":{"parametersType":"object","parameterProperties":["topic","purpose","questions","depth","synthesize","review"],"parameterRequired":["topic"],"outputProperties":["ok","report","review","rounds","subquestions","completed","failed","skipped"],"outputRequired":["ok","report"]}}
 ```
 
-即：loader 导入 ESM 模块 → `inject: ['tools','subagents']` 两个服务在真实 web 组合根部满足 →
-schemastery Config 默认值生效 → `ctx.tools.register(defineTool(...))` 执行后该工具可从
-`ctx.tools` 解析（带 output schema）。插桩副本位于 `_verify/instrumented`（gitignore，一次性），
-交付物 `src/index.js` 在验证前后 sha256 一致（`bc29cbb1…`）。
+即：loader 导入 ESM 模块 → `inject: ['tools','subagents']` 在真实 0.4 web 组合根部满足 →
+schemastery Config 默认值生效 → `ctx.tools.register(defineTool(...))` 执行 → 工具可解析且
+schema 在 0.4 `dsh-tools` 下编译通过。`_verify/instrumented` 为一次性副本（gitignore）；交付物
+`src/index.js` 在插桩前后 sha256 均为 `4f2f7241…`。
 
-### 2.2 关于"没有模型调用时如何观测注册"
+## 3. L3 — 真实安装、启动与运行中 GUI 重载
 
-- web boot 只输出带 token 的 URL；info 级插件日志不会被 boot logger 导出，因此"没有警告"本身
-  不足以证明 apply 执行。
-- 上述 6b（故意失败 → loader 点名插件并打印 apply 抛出的错误）与 6c（插桩 trace）共同提供了
-  **正向**证明；`GET /api/*` 返回 404（`/api` 是 Typert RPC/WebSocket 网关，没有 REST 工具清单）。
-
-## 3. L3 — 规范化打包与真实安装
-
-### 3.1 包身份与清单（作者改为 shmming）
-
-```jsonc
-{
-  "name": "@shmming/dsh-deep-research",
-  "version": "0.2.0",
-  "author": "shmming",
-  "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/Shmming-86/dsh-deep-research.git" },
-  "engines": { "node": "^22.19.0 || >=24.0.0", "dsh": ">=0.2.1-rc.2 <0.3.0" },
-  "dsh": { "manifestVersion": 1, "bundle": { "patch": "./cordis.patch.yml" } },
-  "icon": "./assets/icon.svg",
-  "exports": { ".": { "types": "./types/index.d.ts", "default": "./src/index.js" },
-               "./cordis.patch.yml": "./cordis.patch.yml", "./icon": "./assets/icon.svg",
-               "./locale/*.json": "./locale/*.json", "./package.json": "./package.json" },
-  "files": ["src", "types", "assets", "locale", "cordis.patch.yml", "README.md", "README.zh.md",
-            "CHANGELOG.md", "LICENSE", "docs"],
-  "publishConfig": { "access": "public" }
-}
-```
-
-- **显示元数据**：`locale/en.json` + `locale/zh.json`（`meta.title`/`meta.description`）由 DSH 官方
-  `readPluginMeta` 解析（不执行插件代码）；icon 由 `package.json.icon`（`assets/icon.svg`）解析为
-  data URL。逐字段证据见 [COMPAT.md §6](COMPAT.md)。
-- **类型声明**：`types/index.d.ts` 声明 `name`/`inject`/`Config`/`apply`。
-- **README**：[README.md](README.md)（英文）与 [README.zh.md](README.zh.md)（中文）均包含
-  「基于的原始插件与仓库」章节：原始插件 `@dsh-external/dsh-deep-research` v0.1.0、MIT、
-  原始仓库 <https://github.com/omdsh-dev/dsh-deep-research>（本移植所用快照来源；原项目自身
-  README 的安装示例指向 <https://github.com/dsh-external/dsh-deep-research>）、版权持有者
-  `dsh2026`（依据原 LICENSE）、原项目设计归属，以及本移植的改动说明。
-- **CHANGELOG / LICENSE**：`CHANGELOG.md` 记录 0.2.0 的规范化与移植改动；`LICENSE` 同时保留
-  shmming 与原项目的 MIT 版权声明（`Copyright (c) 2026 dsh2026`，按 MIT 要求逐字复现）。
-
-### 3.2 发布面（npm pack，离线）
+### 3.1 `dsh plugin add link:` 在 DSH 0.4 上
 
 ```bash
-npm_config_cache=$PWD/_verify/npm-cache npm_config_logs_dir=$PWD/_verify/npm-logs \
-  npm pack --dry-run --json --ignore-scripts
+DSH_HOME=$PWD/_verify/install040 dsh --profile drx --from-default-profile web --dump-config
+DSH_HOME=$PWD/_verify/install040 dsh plugin --profile drx add link:$PWD
+DSH_HOME=$PWD/_verify/install040 dsh --profile drx --dump-config | grep -A1 'id: dsh-deep-research'
+DSH_HOME=$PWD/_verify/install040 dsh --profile drx --port 3218 --no-open
 ```
 
-结果：**14 个文件**（必需 11/11 + `docs/{COMPAT,CONTRACT,VERIFICATION}.md`），不含
-`node_modules/`、`_verify/`、`_ref/`、`test/`、`scripts/`。证据：`_verify/npm-pack.json`。
+- pnpm 12.6.0 安装成功（exit 0）；profile 记录 `@shmming/dsh-deep-research: link:<repo>`，
+  `dsh.profile.bundles` 自动追加；`--dump-config` 出现 `- id: dsh-deep-research /
+  name: '@shmming/dsh-deep-research'`；启动后 HTTP 401（正常 auth fence），stdout/stderr 无任何
+  插件相关诊断，`node_modules/@shmming/dsh-deep-research` 解析到本工作区。
+- 该操作经过 DSH 0.4 的 `engines.dsh` 兼容性检查与 bundle patch 校验（对比 §2 的负向准入探针）。
 
-### 3.3 真实安装路径（`dsh plugin add`，非手工 symlink）
+### 3.2 运行中的 Web GUI 热重载（live）
 
-```bash
-DSH_HOME=$PWD/_verify/install-home dsh --profile drl --from-default-profile web --dump-config
-DSH_HOME=$PWD/_verify/install-home dsh plugin --profile drl add link:<repo>
-```
+升级前，`/root/.dsh/logs/plugin-manager-restart.log` 记录了启动时跳过本插件与 `dsh-java-vue-skill`
+（旧 `engines.dsh >=0.2.1-rc.2 <0.3.0` 不兼容 0.4.0-rc.2）。两个插件升级后，向
+`/root/.dsh/profiles/web/cordis.patch.yml` 追加一行 YAML 注释触发 HMR 重新组合（内容值未变；
+该文件在工作区外，经审批写入）。重载结果（运行时注入到当前会话）：
 
-- pnpm 12.6.0 安装成功（`add` 退出码 0），profile `package.json` 记录
-  `"@shmming/dsh-deep-research": "link:<repo>"`，`dsh.profile.bundles` **自动追加**
-  本插件（安装即启用）。
-- 该操作走过 DSH 的兼容性预检（`engines.dsh` 满足 0.2.1-rc.3）与 bundle patch 校验。
-- 随后 `--dump-config` 出现 `- id: dsh-deep-research / name: '@shmming/dsh-deep-research'`；
-  `dsh --profile drl --port 3197 --no-open` 启动成功（401 auth fence、无诊断）。
-- 未执行 git URL 安装（仓库尚未发布/无凭据）；`link:` 与 git 安装共用同一 pnpm + bundle-patch +
-  兼容性检查路径，仅包来源不同。
+- **`deep_research` 工具 schema 被注入本会话工具列表**（`Updated Tool Schemas`），描述/参数与
+  `src/index.js` 一致 → 插件 0.3.0 已被运行中的 GUI 加载并注册；
+- **技能目录更新**：`java-vue`、`java-vue-stack`、`java-vue-audit`、`java-vue-refactor`、
+  `java-vue-review`、`git-workflow`、`naming-conventions`、`module-structure`、`java-backend`、
+  `vue-frontend`、`ddd-architecture` 共 11 个技能出现在 `<available_skills>` → 同工作区
+  `dsh-java-vue`（0.5.0）同时生效。
+- GUI 在重载后仍正常响应（401 auth fence）。
 
-## 4. L4 — 独立 API 与打包审计
+> 该步骤会改动用户的 profile patch 一行注释（已保留，可安全删除）；不属于离线验证脚本的一部分。
 
-见 [COMPAT.md](COMPAT.md)。摘要：
+## 4. L4 — 独立迁移审计（COMPAT-0.4.md）
 
-- **核心结论**：参考项目使用的 `ctx.workflows` 在 0.2.1-rc.3 已不存在；当前服务是
-  `ctx.workflowEngine`，但官方 `web` 组合在根上禁用 `workflow-ptc`，只在 agent preset 的
-  `delegation` group 内以 `isolate: { workflowEngine: true }` 提供 —— 根级插件无法注入。
-  本移植改用官方 subagent seam（`ctx.subagents.startActivation`，workflow 引擎内部同款 seam）是
-  **正确且必要**的。
-- 两种 schema 方言各自合法：工具 `parameters`/`output.schema` 用 defineTool DSL（逐属性
-  `required: true`、object 必须 `additionalProperties`）；subagent `outputSchema` 用受控
-  JSON Schema 子集（object 根、`required: [...]`）。
-- 代码审计计数：**OK 36 / RISK 11 / BUG 1（closed）**；rev D 已复验（回退改名文档行即
-  `d789c4b7…`）。
-- 规范化打包审计（COMPAT §6，55 项）：**OK 50 / RISK 5 / BUG 0**。发现的许可证归属问题
-  BUG-P1（原项目 MIT 版权声明未逐字保留）已修复（`LICENSE` 同时保留 shmming 与
-  `dsh2026` 的声明）；原始仓库引用 RISK-P05 已按证据澄清（快照来源 omdsh-dev，原 README
-  安装示例指向 dsh-external，原 package.json 无 repository 字段）。剩余 5 项为低风险、
-  不阻塞发布（详见 COMPAT §6）。
+[COMPAT-0.4.md](COMPAT-0.4.md)（304 行）由独立审计代理完成，针对 `src/index.js`
+sha256 `4f2f7241…`（891 行）：
 
-## 5. 验证过程中发现并修复的真实 bug
+- **升级路径**：0.2.1-rc.3 → 0.4.0-rc.2 共 254 条升级指南项；**37 条全文读取**、217 条仅索引摘要、
+  1 条属目标版本之后（`v0.4.0-rc.2/new-text-file-permissions`）；无任何影响本插件所用表面的指南被遗漏。
+- **§2 API 映射** 22 行 → OK 20 / RISK 2 / BUG 0；**§3 逐行审查** 47 行 → OK 36 / RISK 11 / BUG 0；
+  **合计 OK 56 / RISK 13 / BUG 0**（无开放 BUG）。
+- 关键结论：`startActivation` 扁平 spec 与 0.4 `SubagentActivationSpec` 完全匹配；从不发送
+  `request`/`outputSchema`/`structured`；结果按 `output` 文本 + `stopReason` + `diagnostic` 处理；
+  角色 JSON 由 `extractJsonObject`/严格根规则解析并由真实 `validateJsonSchemaValue` 校验；两个 schema
+  均通过 `assertObjectJsonSchema`；`defineTool` 编译不变 DSL；`engines.dsh ^0.4.0-rc.2` 接受
+  0.4.0-rc.2/rc.3/0.4.0/0.4.1/0.4.1-alpha.1，拒绝 0.5.0/0.3/0.2；`engines.node` 与 DSH 0.4 匹配。
+- 主要残留 RISK（详见文档，均为低风险/已记录）：首个可解析对象优先（多对象回复中若第一个对象
+  schema 不合法会失败，不会尝试后续对象）；严格 `additionalProperties:false` 而提示词未要求“不要额外字段”；
+  未传 `maxDepth`（根注册工具对子代理可见，存在嵌套调用可能）；`maxParallel` 未与
+  `maxActiveSubagents`(8) 联动、启动失败（容量/无效模型）会中止整次调用；提示词点名
+  `web_search`/`web_fetch` 而非 PTC/chat preset 的工具形态；对花括号密集文本的提取复杂度。
+- 审计期间 Lead 修复的一处问题：**顶层数组根被内部对象“救回”**（`[{"confirmed":...}]` 曾被接受）；
+  已实现严格整条回复根规则并由测试锁定。审计另指出 `cordis.patch.yml` 旧注释（workflowEngine 在
+  0.4 已移除）→ 已更正注释（不影响代码 sha）。
 
-| # | 严重性 | 发现者 | 现象 | 根因 | 修复（rev） |
-|---|---|---|---|---|---|
-| BUG-1 | **致命**（工具完全不可用） | compat-auditor | 所有子代理被判失败；`TypeError: activation.dispose is not a function`；每个子代理泄漏未 dispose | `ctx.subagents.startActivation` 返回 `Promise<SubagentActivation>`（`dsh-subagent/lib/types/index.d.ts:145`；impl `async`），旧代码未 `await` | `await ctx.subagents.startActivation({...})`，并处理"发布过程中被取消"与启动失败（rev B） |
-| BUG-2 | 高（数据错误） | test-harness | `questions` 参数被双重包装成 `{question:{question:'…'}}`：子代理提示词与报告出现 `[object Object]` | `parseQuestionList` 已返回 `{question}`，调用处又 `map(question => ({ question }))` | `givenQuestions.map(item => ({ ...item }))`（rev C） |
-| RISK-05 | 低（潜在掩盖结果） | compat-auditor | 若 `dispose()` 同步抛错，会从 `finally` 逃出并掩盖本次调用结果 | `Promise.resolve(activation.dispose())` 无法捕获同步 throw | `Promise.resolve().then(() => activation.dispose()).catch(() => {})`（rev D） |
+## 5. 本轮迁移/优化改动（相对 0.2.x）
 
-修复后回归：单元 20/20；异步 seam/取消/发布期取消/同步抛 dispose 的专项 harness 全部通过；
-审计 rev D 复验（反向编辑可逐字节还原 rev C，证明改动唯一）。
+| 项 | 旧（0.2.1-rc.3） | 新（0.4.0-rc.2） | 证据 |
+|---|---|---|---|
+| 子代理调用 | `startActivation({ request: { prompt, parent, outputSchema } })` | 扁平 `{ provider, label, delivery, signal, prompt, parent, agentOptions? }` | `dsh-subagent` 0.4 README/types；升级指南 `v0.3.0-rc.4/subagent-results` |
+| 结构化结果 | subagent `outputSchema` → `result.structured` | 提示词要求在最终文本返回单个 JSON 对象；本地提取 + `validateJsonSchemaValue` 校验；严格对象根 | `src/index.js` `parseStructuredOutput` 等；`@deepseek-ai/dsh-tools` 导出 |
+| 停止原因 | 仅区分 `completed` | `completed` 才按成功；`error`/`aborted`/`max-tokens`/`refusal` 失败并写明原因 | 0.4 `SubagentStopReason` |
+| 兼容声明 | `engines.dsh >=0.2.1-rc.2 <0.3.0`；node `^22.19 \|\| >=24`；peers 0.2.x | `engines.dsh ^0.4.0-rc.2`；node `^24.22.3 \|\| >=26.13.1`；peers 0.4.x | DSH 0.4 包清单 + 升级指南 |
+| 测试/校验 | 20 单测 / 8 profile 检查 / 9 项 DSH 0.2 硬编码 | 34 单测 / 9 profile 检查 / 运行时解析 `DSH_BIN`+`DSH_INSTALL_DIR` | `test/`、`scripts/verify-profile.mjs` |
+| 文档 | 0.2.x 审计 | 新增 `docs/COMPAT-0.4.md`、更新 CONTRACT/README/VERIFICATION/CHANGELOG（0.3.0）、`COMPAT.md` 标注历史范围 | 本仓库 |
+
+历史修复（0.2.x 轮次，仍保留在代码与测试中）：BUG-1 `startActivation` 未 `await`（致命）、
+BUG-2 `questions` 双重包装、RISK-05 disposal 加固、许可证 BUG-P1（上游 MIT 声明逐字保留）。
+本轮新增修复：严格 JSON 根规则（见 §4）、`cordis.patch.yml` 过时注释、测试 helper 的 PATH 解析兜底。
 
 ## 6. 未覆盖项（明确声明）
 
-- **未做真实模型端到端调用**（0 API 配额消耗）。工具的真实子代理编排、模型路由、web_search
-  行为属于 DSH 已测试 seam 的行为；本插件对这些调用的请求形状已用真实 seam 契约与 fake seam
-  断言。若需真实验证：把插件装进一个可写 profile，启动 `dsh web`，在会话里说
-  「深度调研一下 ……，出一份带引用的报告」，或 `dsh --profile <p> "用 deep_research 调研 ……"`。
-- 模型分级（`plannerModel` 等）只验证了请求透传，未验证具体模型的真实响应。
-- `maxParallel` 的 live 并发只在单元测试中验证（fake seam 高水位），未在真实子代理上测。
-- 未执行 **git URL** 安装与市场（market index）上架验证；仓库尚未发布，`link:` 安装已覆盖
-  同一 pnpm + bundle patch + 兼容性检查路径。上架还需要的市场索引字段属于外部清单，
-  不在本包内。
-- 未添加 `README.i18n.yaml`（DSH 官方仓库的文档流水线用于记录双语 README 的 git blob 配对，
-  不是插件运行/加载要求）；若本仓库接入该流水线再加。
-- 未验证其它 profile（如 tui/sdk）；本插件依赖根级 `tools` + `subagents`，官方 `web`/`headless`
-  模板满足，其它组合需自行确认。
+- **未做真实模型端到端调用**（0 API 配额消耗）：真实子代理的 JSON 合规率、`deep_research` 完整
+  研究流程的模型侧行为未验证；工具注册、schema 编译、编排逻辑、JSON 提取/校验、取消/预算均通过
+  真实 0.4 `defineTool`/`validateJsonSchemaValue` + 假 async seam + 真实 profile boot 验证。
+- 未验证 DSH `0.4.1-alpha.1` 及更高版本（`engines.dsh ^0.4.0-rc.2` 在 semver 上接受 0.4.1/0.4.1-alpha.1，
+  但仅针对 0.4.0-rc.2 运行）；0.2.x 不再受 0.3.0 支持。
+- 未在真实 PTC / chat preset 下实测子代理的工具形态（提示词仍点名 `web_search`/`web_fetch`）；
+  未验证其它 profile（tui/sdk）及 Node 24。
+- 未执行 npm publish、市场索引上架、tarball 安装；仅 `npm pack --dry-run`（15 文件）与
+  `dsh plugin add link:` 本地安装。
+- 同工作区的 `dsh-java-vue/`（v0.5.0，11 技能，65 项自测）由其独立会话迁移；本轮仅从运行中
+  技能目录确认其 11 个技能已加载，未在此重复审计其内容。
 
-## 7. 复现命令汇总
+## 7. 复现命令
 
 ```bash
-cd <repo>
+cd <repo>          # 本次验证时为 /data/code/dsh-plugin
 
-# L1 单元/契约（离线、零依赖、~0.3s）
+# L1 单元/契约（离线、无模型调用）
 npm test
 
-# L2 真实 DSH profile（scratch DSH_HOME、无模型调用、无网络）
+# L2 真实 DSH 0.4 profile（scratch DSH_HOME、无网络/凭据）
 npm run verify:profile
 cat _verify/profile-report.md
 
-# L3 发布面与显示元数据
-npm pack --dry-run --json --ignore-scripts | head -40    # 14 files
-node -e "..."   # 见 §3.1；官方 readPluginMeta 由验证脚本 check 7 自动执行
+# L3 真实安装（scratch profile）与启动
+DSH_HOME=$PWD/_verify/install040 dsh --profile drx --from-default-profile web --dump-config
+DSH_HOME=$PWD/_verify/install040 dsh plugin --profile drx add link:$PWD
+DSH_HOME=$PWD/_verify/install040 dsh --profile drx --dump-config | grep -A1 'id: dsh-deep-research'
+DSH_HOME=$PWD/_verify/install040 dsh --profile drx --port 3218 --no-open
 
-# L3 真实安装（scratch home）
-DSH_HOME=$PWD/_verify/install-home dsh --profile drl --from-default-profile web --dump-config
-DSH_HOME=$PWD/_verify/install-home dsh plugin --profile drl add link:$PWD
-DSH_HOME=$PWD/_verify/install-home dsh --profile drl --dump-config | grep -A1 'id: dsh-deep-research'
-
-# L4 审计文档
-sed -n '1,60p' docs/COMPAT.md
+# L4 审计
+sed -n '1,80p' docs/COMPAT-0.4.md
 ```

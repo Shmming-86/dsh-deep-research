@@ -1,25 +1,38 @@
 /**
- * Fake cordis context for offline unit tests of `dsh-deep-research`.
+ * Fake cordis context for offline unit tests of `@shmming/dsh-deep-research` on
+ * DSH 0.4.0-rc.2.
  *
  * It provides exactly the two seams the plugin injects:
  *   - `ctx.tools.register(tool)`  — records the compiled tool definition.
- *   - `ctx.subagents.startActivation(spec)` — scripted child activations.
+ *   - `ctx.subagents.startActivation(spec)` — scripted child activations,
+ *     modelled on the DSH 0.4 seam:
+ *       * the spec is FLAT: `{ provider, label, delivery, signal, prompt, parent,
+ *         agentOptions? }` — a legacy `request` wrapper or `outputSchema` key is
+ *         rejected by the fake (guard: those were removed in 0.3.0-rc.4);
+ *       * the call is async and returns `{ childId, name, messageId, result,
+ *         dispose }` after a macrotask tick;
+ *       * `result` is `{ stopReason, output: ContentBlock[], diagnostic? }` —
+ *         there is no `structured` channel. Planner/researcher respond with ONE
+ *         JSON object as their final assistant TEXT (see structuredResult).
  *
- * Every activation is matched against registered scripts by child label and/or
- * prompt substring. A script supplies the child's result, either directly, from
- * an async function, or as {@link DEFER} (the result stays pending until the
- * activation is disposed or released manually — needed for cancellation tests).
+ * Scripts are matched by child label and/or prompt substring. A script supplies
+ * the child's result directly, from a function (sync or async), or as {@link DEFER}
+ * (result stays pending until dispose()/release — needed for cancellation tests).
  *
- * The fake records everything the contract promises about a child call:
- * provider, label, delivery, signal, request.parent, prompt text, the requested
- * output schema, agentOptions/model, plus concurrency high-water (activations
- * whose result has not settled) and per-activation disposal counts.
+ * Recorded per activation: `provider`, `label`, `delivery`, `signal`, `prompt`,
+ * `promptText`, `parent`, `agentOptions`, `model`, `spec`, `specKeys`, and after
+ * settlement `stopReason` / `diagnostic` / `output` / `outputText`, plus
+ * concurrency high-water (activations whose result has not settled) and per
+ * activation disposal counts.
  *
  * No timers are left behind: deferred activations settle when disposed.
  */
 
 /** Sentinel returned by a script to keep the activation's result pending. */
 export const DEFER = Symbol.for('fake-context.defer')
+
+/** Label pattern for research children: `研究·第<round>轮·<i>`. */
+export const RESEARCH_LABEL = /^研究·第\d+轮·\d+$/
 
 /** Promise-based sleep used to force observable overlap between activations. */
 export function delay(ms) {
@@ -82,24 +95,85 @@ export function textBlocks(text) {
   return [{ type: 'text', text }]
 }
 
-/** A successful text child result. */
-export function textResult(text) {
-  return { stopReason: 'completed', output: textBlocks(text) }
-}
-
-/** A successful structured child result. */
-export function structuredResult(structured, text = '') {
-  return { stopReason: 'completed', output: textBlocks(text), structured }
-}
-
-/** A failed child result. */
-export function errorResult(diagnostic) {
+/**
+ * A text child result.
+ * @param {string} text - final assistant text.
+ * @param {{ stopReason?: string, diagnostic?: string, output?: Array<{type: string, text: string}> }} [options]
+ */
+export function textResult(text, options = {}) {
   return {
-    stopReason: 'error',
-    output: [],
+    stopReason: options.stopReason ?? 'completed',
+    output: options.output ?? textBlocks(text),
+    ...(options.diagnostic === undefined ? {} : { diagnostic: options.diagnostic }),
+  }
+}
+
+/**
+ * Wrap a JSON document the way a child might emit it in its final text.
+ * @param {string} json - serialized JSON.
+ * @param {{ mode?: 'bare' | 'fenced' | 'prose', language?: string, prefix?: string, suffix?: string }} [options]
+ * @returns {string}
+ */
+export function wrapJsonText(json, options = {}) {
+  const mode = options.mode ?? 'bare'
+  if (mode === 'bare') return json
+  if (mode === 'fenced') {
+    const language = options.language ?? 'json'
+    const prefix = options.prefix ?? ''
+    const suffix = options.suffix ?? ''
+    return prefix + '```' + language + '\n' + json + '\n```' + suffix
+  }
+  if (mode === 'prose') {
+    const prefix = options.prefix ?? '以下是最终结果：\n'
+    const suffix = options.suffix ?? '\n以上为全部内容。'
+    return prefix + json + suffix
+  }
+  throw new TypeError(`fake structuredResult: unknown mode ${String(mode)}`)
+}
+
+/**
+ * A successful structured-role child result: the JSON object is emitted as the
+ * child's final assistant TEXT (DSH 0.4 has no `structured` channel).
+ *
+ * `mode` selects the text envelope the parser must tolerate:
+ *   - `'bare'`   — `{...}` (default)
+ *   - `'fenced'` — ```` ```json\n{...}\n``` ````
+ *   - `'prose'`  — `前言\n{...}\n后记`
+ * `stopReason` / `diagnostic` pass through so non-completed outcomes can be
+ * scripted with an otherwise valid JSON payload.
+ *
+ * @param {unknown} value - the object to serialize as JSON.
+ * @param {{
+ *   mode?: 'bare' | 'fenced' | 'prose',
+ *   language?: string,
+ *   prefix?: string,
+ *   suffix?: string,
+ *   jsonText?: string,
+ *   stopReason?: string,
+ *   diagnostic?: string,
+ * }} [options]
+ */
+export function structuredResult(value, options = {}) {
+  const json = options.jsonText ?? JSON.stringify(value)
+  return textResult(wrapJsonText(json, options), options)
+}
+
+/**
+ * A failed child result (default stopReason `'error'`); for other non-completed
+ * stop reasons pass `{ stopReason: 'max-tokens' | 'refusal' | 'aborted' }`.
+ * @param {string} [diagnostic]
+ * @param {{ stopReason?: string, output?: Array<{type: string, text: string}> }} [options]
+ */
+export function errorResult(diagnostic, options = {}) {
+  return {
+    stopReason: options.stopReason ?? 'error',
+    output: options.output ?? [],
     ...(diagnostic === undefined ? {} : { diagnostic }),
   }
 }
+
+/** Legacy spec keys removed from the 0.4 seam; the fake rejects them. */
+const LEGACY_SPEC_KEYS = ['request', 'outputSchema']
 
 /**
  * Create a fake cordis context.
@@ -124,7 +198,9 @@ export function createFakeContext(options = {}) {
   const events = []
   /** @type {any[]} */
   const logs = []
-  const accessed = { workflows: 0 }
+  /** @type {any[]} */
+  const legacySpecs = []
+  const accessed = { workflows: 0, workflowEngine: 0 }
 
   let active = 0
   let highWater = 0
@@ -145,68 +221,85 @@ export function createFakeContext(options = {}) {
     return true
   }
 
-  /** Default result when no script matches: schema-aware, never hangs the run. */
+  /** Default result when no script matches: role-aware, never hangs the run. */
   const defaultResult = (record) => {
-    const properties = record.outputSchema?.properties
-    if (properties?.scope !== undefined) {
-      return structuredResult(
-        {
-          scope: '默认答案空间',
-          dimensions: ['默认维度'],
-          questions: [{ question: '默认问题', dimension: '默认维度' }],
-          coverage_gaps: [],
-        },
-        '规划默认输出',
-      )
+    if (record.label === '规划') {
+      return structuredResult({
+        scope: '默认答案空间',
+        dimensions: ['默认维度'],
+        questions: [{ question: '默认问题', dimension: '默认维度' }],
+        coverage_gaps: [],
+      })
     }
-    if (properties?.confirmed !== undefined) {
-      return structuredResult(
-        {
-          confirmed: [{ claim: '默认结论', source: 'https://example.test/default', confidence: 'high' }],
-          uncertain: [],
-          gaps: [],
-        },
-        '研究默认输出',
-      )
+    if (RESEARCH_LABEL.test(record.label)) {
+      return structuredResult({
+        confirmed: [{ claim: '默认结论', source: 'https://example.test/default', confidence: 'high' }],
+        uncertain: [],
+        gaps: [],
+      })
     }
     return textResult(options.defaultText ?? '默认子代理文本输出')
   }
 
   const startActivation = async (spec) => {
-    if (spec === null || typeof spec !== 'object') {
-      throw new TypeError('fake startActivation requires an activation spec')
+    if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) {
+      throw new TypeError('fake startActivation requires an activation spec object')
+    }
+    // DSH 0.4 guard: the old { request: {...} } wrapper and outputSchema were
+    // removed by the 0.3.0-rc.4 seam change. Reject them loudly so a regression
+    // to the 0.2/0.3 seam fails every run instead of being silently tolerated.
+    for (const key of LEGACY_SPEC_KEYS) {
+      if (Object.hasOwn(spec, key)) {
+        legacySpecs.push({ key, spec })
+        throw new TypeError(
+          `fake startActivation: DSH 0.4 takes a flat spec; legacy "${key}" key is not allowed `
+          + '(removed in dsh-subagent 0.4 — pass prompt/parent/agentOptions at top level)',
+        )
+      }
     }
     if (typeof spec.provider !== 'string') throw new TypeError('fake startActivation: spec.provider must be a string')
     if (typeof spec.label !== 'string') throw new TypeError('fake startActivation: spec.label must be a string')
-    // The real seam (SubagentRuntime.startActivation) is async and publishes the
-    // child after a tick; a synchronous fake would mask an implementation that
-    // forgets to `await`. Always yield a macrotask, even when the delay is 0.
+    if (!Array.isArray(spec.prompt)) throw new TypeError('fake startActivation: spec.prompt must be a ContentBlock[]')
+    // The real seam publishes the child asynchronously; a synchronous fake would
+    // mask an implementation that forgets to `await`. Always yield a macrotask.
     await delay(publicationDelayMs)
-    const request = spec.request ?? {}
-    const prompt = Array.isArray(request.prompt) ? request.prompt : []
+
+    const seq = ++activationSeq
+    const id = `fake-child-${seq}`
+    const name = typeof spec.name === 'string' && spec.name.length > 0 ? spec.name : id
+    const messageId = `fake-message-${seq}`
+    const prompt = spec.prompt
     const record = {
-      id: `fake-child-${++activationSeq}`,
+      id,
+      seq,
+      name,
+      messageId,
       provider: spec.provider,
       label: spec.label,
       delivery: spec.delivery,
       signal: spec.signal,
-      request,
-      promptBlocks: prompt,
+      prompt,
       promptText: prompt
         .filter(block => block?.type === 'text')
         .map(block => block.text ?? '')
         .join('\n'),
-      outputSchema: request.outputSchema,
-      agentOptions: request.agentOptions,
-      model: request.agentOptions?.model,
+      parent: spec.parent,
+      agentOptions: spec.agentOptions,
+      model: spec.agentOptions?.model,
+      spec,
+      specKeys: Object.keys(spec),
       startedAt: Date.now(),
       result: undefined,
+      activation: undefined,
       settled: false,
       settledAt: undefined,
       disposed: false,
       disposeCount: 0,
+      stopReason: undefined,
+      diagnostic: undefined,
+      output: undefined,
+      outputText: undefined,
       response: undefined,
-      spec,
     }
 
     let resolveResult
@@ -229,6 +322,12 @@ export function createFakeContext(options = {}) {
       if (record.settled) return false
       record.settled = true
       record.settledAt = Date.now()
+      record.stopReason = value?.stopReason
+      record.diagnostic = value?.diagnostic
+      record.output = value?.output
+      record.outputText = Array.isArray(value?.output)
+        ? value.output.filter(block => block?.type === 'text').map(block => block.text ?? '').join('')
+        : undefined
       active -= 1
       events.push({ type: 'settle', id: record.id, label: record.label, value })
       return true
@@ -252,8 +351,8 @@ export function createFakeContext(options = {}) {
       try {
         const outcome = typeof respond === 'function' ? await respond(record) : respond
         if (outcome === DEFER) return
-        record.response = outcome
-        record.release(outcome ?? defaultResult(record))
+        record.response = outcome ?? defaultResult(record)
+        record.release(record.response)
       } catch (error) {
         record.response = { stopReason: 'error', output: [], diagnostic: String(error?.message ?? error) }
         record.release(record.response)
@@ -261,8 +360,11 @@ export function createFakeContext(options = {}) {
     }
     void settleFromScript()
 
-    return {
+    // DSH 0.4 activation handle: { childId, name, messageId?, result, dispose }.
+    const activation = {
       childId: record.id,
+      name: record.name,
+      messageId: record.messageId,
       result: resultPromise,
       dispose: async () => {
         record.disposeCount += 1
@@ -270,12 +372,14 @@ export function createFakeContext(options = {}) {
         record.disposed = true
         events.push({ type: 'dispose', id: record.id, label: record.label })
         // A real provider's dispose() tears the child down and settles its run
-        // (cancelled); the deferred script must do the same or the caller's
+        // (aborted); a deferred script must do the same or the caller's
         // `await activation.result` could never resume.
-        record.release({ stopReason: 'cancelled', output: [], structured: undefined })
+        record.release({ stopReason: 'aborted', output: [] })
         await Promise.resolve()
       },
     }
+    record.activation = activation
+    return activation
   }
 
   const ctx = {
@@ -296,6 +400,7 @@ export function createFakeContext(options = {}) {
     activations,
     events,
     logs,
+    legacySpecs,
     accessed,
     /** Register a scripted child responder. */
     script(matcher, respond) {
@@ -331,7 +436,7 @@ export function createFakeContext(options = {}) {
     /** Release any still-pending fake result (test cleanup only; not counted). */
     disposeAll() {
       for (const record of activations) {
-        if (!record.settled) record.release({ stopReason: 'cancelled', output: [], structured: undefined })
+        if (!record.settled) record.release({ stopReason: 'aborted', output: [] })
       }
     },
   }
@@ -341,6 +446,14 @@ export function createFakeContext(options = {}) {
     enumerable: false,
     get() {
       accessed.workflows += 1
+      return undefined
+    },
+  })
+  Object.defineProperty(ctx, 'workflowEngine', {
+    configurable: true,
+    enumerable: false,
+    get() {
+      accessed.workflowEngine += 1
       return undefined
     },
   })

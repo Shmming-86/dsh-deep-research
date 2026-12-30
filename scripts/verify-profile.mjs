@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 /**
  * Profile-level install/load verification for @shmming/dsh-deep-research
- * against the CURRENT DeepSeek Harness runtime (0.2.1-rc.3).
+ * against the running DeepSeek Harness runtime (target 0.4.0-rc.2).
+ *
+ * The runtime is resolved, never hardcoded: `dsh` comes from `DSH_BIN` or PATH,
+ * the installation from `DSH_INSTALL_DIR` or the launcher's own package.json,
+ * and the official `@deepseek-ai/dsh-app-boot` reader from that same install
+ * tree (a legacy /usr/lib install is detected and refused).
  *
  * What this proves, in a throwaway DSH home inside the workspace:
  *   0. Preconditions: runtime version, plugin manifest, patch row identity,
@@ -11,8 +16,10 @@
  *   2. The plugin is "installed" without pnpm/network: a node_modules symlink
  *      plus a manifest bundle selection and a `link:` dependency.
  *   3. `--dump-config` composes the plugin's bundle patch: exactly one active
- *      root row id `dsh-deep-research` with the expected package name, while
- *      the base web composition (workflow-ptc, tool-web) remains intact.
+ *      root row id `dsh-deep-research` with the expected package name and no
+ *      admission/denial diagnostic, while the base web composition for this
+ *      runtime (tool-web, subagent + subagent-spawn-in-process, skill +
+ *      tool-skill, tools + tool-registry-native) remains intact.
  *   4. `--dump-config-schema` imports every composed plugin module and
  *      projects its Config. Our row must reach status `schema` with the
  *      contract's Config fields (a real module-load proof).
@@ -59,6 +66,7 @@ import http from 'node:http'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
 import { createServer } from 'node:net'
+import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import process from 'node:process'
 
@@ -69,15 +77,24 @@ const VERIFY_DIR = path.join(WORKSPACE, '_verify')
 const DSH_HOME = path.join(VERIFY_DIR, 'home')
 const BASELINE_HOME = path.join(VERIFY_DIR, 'baseline-home')
 
-const DSH_BIN = '/usr/bin/dsh'
 const PLUGIN_NAME = '@shmming/dsh-deep-research'
 const PLUGIN_ID = 'dsh-deep-research'
-const EXPECTED_DSH = '0.2.1-rc.3'
+const EXPECTED_DSH = '0.4.0-rc.2'
 const BOOT_START_PORT = 3098
 
-/** Installed (out-of-tree) official plugin-metadata reader; not a workspace dep. */
-const APP_BOOT_PACKAGE = '/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-app-boot/package.json'
-const APP_BOOT_ENTRY = '/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js'
+/**
+ * Runtime paths, filled by resolveRuntime() before any check runs. Nothing is
+ * hardcoded: DSH_BIN <- $DSH_BIN ?? PATH `dsh`; DSH_INSTALL_DIR <- $DSH_INSTALL_DIR
+ * ?? the launcher's own package.json; APP_BOOT_* <- `@deepseek-ai/dsh-app-boot`
+ * resolved from that installation (same node_modules tree, version cross-checked).
+ */
+let DSH_BIN = null
+let DSH_INSTALL_DIR = null
+let APP_BOOT_PACKAGE = null
+let APP_BOOT_ENTRY = null
+/** The old /usr/lib DSH 0.2.x install, detected only so the script can refuse it. */
+const LEGACY_INSTALL_DIR = '/usr/lib/node_modules/@deepseek-ai/dsh'
+const LEGACY_DSH_BIN = '/usr/bin/dsh'
 /** Localized display titles the plugin must declare in locale/*.json. */
 const DISPLAY_TITLE = { en: 'Deep Research', zh: '深度研究' }
 /** npm cache/log dir kept inside the writable workspace (the real home is read-only). */
@@ -96,7 +113,7 @@ const PACK_REQUIRED_FILES = [
   'CHANGELOG.md',
   'LICENSE',
 ]
-const PACK_FORBIDDEN_PREFIXES = ['node_modules/', '_verify/', '_ref/', '_leadcheck/', '_scratch/', '_testhome/', 'test/', 'scripts/']
+const PACK_FORBIDDEN_PREFIXES = ['node_modules/', '_verify/', '_ref/', '_leadcheck/', '_scratch/', '_testhome/', 'dsh-java-vue/', 'test/', 'scripts/', '_scratch-smoke.mjs']
 const BOOT_TIMEOUT_MS = 90_000
 const STOP_TIMEOUT_MS = 15_000
 const REQUIRED_CONFIG_FIELDS = [
@@ -192,6 +209,128 @@ function assertSafeDir(dir) {
   ensure(resolved !== path.resolve(os.homedir(), '.dsh'), 'refusing to touch the real ~/.dsh')
   ensure(resolved !== path.resolve(os.homedir()), 'refusing to touch the home directory itself')
   ensure(resolved !== WORKSPACE, 'refusing to remove the workspace root')
+}
+
+// ── Runtime resolution (running 0.4 install, never a legacy one) ─────────────
+function isExecutableFile(file) {
+  try {
+    if (!fs.statSync(file).isFile()) return false
+    fs.accessSync(file, fs.constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Walk up from a file until a package.json naming `expectedName` is found. */
+function findPackageDir(startFile, expectedName) {
+  let dir = path.dirname(fs.realpathSync(startFile))
+  for (;;) {
+    const manifest = path.join(dir, 'package.json')
+    if (existsFile(manifest)) {
+      try {
+        if (JSON.parse(readText(manifest)).name === expectedName) return dir
+      } catch {
+        /* keep walking */
+      }
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) return null
+    dir = parent
+  }
+}
+
+/**
+ * Resolve the runtime from the environment instead of hardcoded paths:
+ *   DSH_BIN          <- $DSH_BIN ?? first executable `dsh` on PATH
+ *   DSH_INSTALL_DIR  <- $DSH_INSTALL_DIR ?? the launcher's own @deepseek-ai/dsh package
+ *   APP_BOOT_*       <- @deepseek-ai/dsh-app-boot resolved from that installation
+ * The reader must come from the same node_modules tree (sibling of the dsh
+ * package or nested under it) so a legacy /usr/lib install cannot be mixed in.
+ */
+function resolveRuntime() {
+  let bin = process.env.DSH_BIN?.trim() || null
+  if (bin !== null) {
+    ensure(isExecutableFile(bin), `DSH_BIN=${JSON.stringify(bin)} is not an executable file`)
+    bin = path.resolve(bin)
+  } else {
+    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+      if (dir === '') continue
+      const candidate = path.join(dir, 'dsh')
+      if (isExecutableFile(candidate)) {
+        bin = candidate
+        break
+      }
+    }
+  }
+  ensure(bin !== null, 'cannot resolve the dsh launcher: set DSH_BIN or put `dsh` on PATH')
+  DSH_BIN = bin
+
+  let installDir = process.env.DSH_INSTALL_DIR?.trim() || null
+  if (installDir !== null) {
+    ensure(fs.existsSync(installDir), `DSH_INSTALL_DIR=${JSON.stringify(installDir)} does not exist`)
+    installDir = fs.realpathSync(installDir)
+  } else {
+    installDir = findPackageDir(bin, '@deepseek-ai/dsh')
+  }
+  ensure(installDir !== null, `cannot derive the @deepseek-ai/dsh install directory from ${bin}; set DSH_INSTALL_DIR`)
+  const installPkgPath = path.join(installDir, 'package.json')
+  ensure(existsFile(installPkgPath), `${installDir}/package.json is missing`)
+  const installPkg = JSON.parse(readText(installPkgPath))
+  ensure(installPkg.name === '@deepseek-ai/dsh', `${installPkgPath} names ${JSON.stringify(installPkg.name)}, expected "@deepseek-ai/dsh"`)
+  DSH_INSTALL_DIR = installDir
+
+  let appBootEntry = null
+  try {
+    appBootEntry = createRequire(installPkgPath).resolve('@deepseek-ai/dsh-app-boot')
+  } catch (error) {
+    const sibling = path.join(path.dirname(installDir), 'dsh-app-boot', 'lib', 'index.js')
+    if (existsFile(sibling)) appBootEntry = sibling
+    else throw new Error(`cannot resolve @deepseek-ai/dsh-app-boot from ${installPkgPath}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  appBootEntry = fs.realpathSync(appBootEntry)
+  const appBootDir = findPackageDir(appBootEntry, '@deepseek-ai/dsh-app-boot')
+  ensure(appBootDir !== null, `${appBootEntry} does not belong to an @deepseek-ai/dsh-app-boot package`)
+  const sameTree = appBootDir.startsWith(installDir + path.sep) || path.dirname(appBootDir) === path.dirname(installDir)
+  ensure(sameTree, `@deepseek-ai/dsh-app-boot at ${appBootDir} is not part of the dsh installation at ${installDir}; refusing a reader from another install`)
+  APP_BOOT_ENTRY = appBootEntry
+  APP_BOOT_PACKAGE = path.join(appBootDir, 'package.json')
+
+  // Detect the legacy 0.2.x install only so the checks can prove it is unused.
+  let legacy = null
+  try {
+    const legacyDir = fs.realpathSync(LEGACY_INSTALL_DIR)
+    const legacyManifest = path.join(legacyDir, 'package.json')
+    if (existsFile(legacyManifest)) {
+      legacy = {
+        dir: legacyDir,
+        version: JSON.parse(readText(legacyManifest)).version ?? null,
+        bin: fs.existsSync(LEGACY_DSH_BIN) ? fs.realpathSync(LEGACY_DSH_BIN) : null,
+      }
+    }
+  } catch {
+    legacy = null
+  }
+
+  state.runtime = {
+    bin: DSH_BIN,
+    binReal: fs.realpathSync(DSH_BIN),
+    installDir: DSH_INSTALL_DIR,
+    installVersion: installPkg.version ?? null,
+    appBootEntry: APP_BOOT_ENTRY,
+    appBootPackage: APP_BOOT_PACKAGE,
+    appBootVersion: JSON.parse(readText(APP_BOOT_PACKAGE)).version ?? null,
+    legacy,
+  }
+  return state.runtime
+}
+
+/** Refuse a runtime that resolves into the legacy /usr/lib install. */
+function assertRuntimeIsNotLegacy(runtime) {
+  ensure(runtime !== undefined, 'runtime was not resolved')
+  ensure(runtime.legacy === null || runtime.installDir !== runtime.legacy.dir, `the resolved install is the legacy ${runtime.legacy.version} tree at ${runtime.installDir}; refusing it`)
+  ensure(runtime.legacy === null || !runtime.binReal.startsWith(runtime.legacy.dir + path.sep), `dsh resolves to the legacy install (${runtime.binReal}); refusing it`)
+  ensure(runtime.legacy === null || !runtime.appBootEntry.startsWith(runtime.legacy.dir + path.sep), `app-boot resolves into the legacy install (${runtime.appBootEntry}); refusing it`)
 }
 
 // ── Process helpers ─────────────────────────────────────────────────────────
@@ -506,6 +645,15 @@ function diagLines(diagnostics) {
   return [...(diagnostics ?? [])].map((diagnostic) => `dsh: ${diagnostic.level}:${diagnostic.path === undefined ? '' : ` [${diagnostic.path}]`} ${diagnostic.message}`)
 }
 
+/** Lines that would mean our plugin row/bundle was denied during composition. */
+const ADMISSION_DIAGNOSTIC = /skipping profile bundle|disabling profile plugin|incompatible|not compatible/i
+
+function pluginAdmissionDiagnostics(text) {
+  return String(text ?? '')
+    .split(/\r?\n/)
+    .filter((line) => ADMISSION_DIAGNOSTIC.test(line) && (line.includes(PLUGIN_NAME) || line.includes(PLUGIN_ID)))
+}
+
 // ── Semver / manifest helpers (no dependencies) ────────────────────────────
 /** Parse a semver string into comparable parts (build metadata ignored). */
 function parseSemver(value) {
@@ -630,7 +778,11 @@ function sha256(file) {
  * startup diagnostics), so "no warning" alone cannot prove apply() ran. This
  * copy appends a small wrapper to the *copy* of `src/index.js` that appends
  * JSON trace events to a file: one at apply() entry and one immediately after
- * the tool registration returns, resolved back through `ctx.tools.get`.
+ * the tool registration returns, resolved back through `ctx.tools.get`. That
+ * second event also records the *compiled* definition `defineTool` produced
+ * under the running @deepseek-ai/dsh-tools (parameter/output JSON-Schema
+ * properties and required lists), so the 0.4 schema DSL conversion is proven
+ * at boot, not only registry resolution.
  * The deliverable itself is never modified (the caller hash-checks it).
  */
 function buildInstrumentedCopy() {
@@ -657,8 +809,24 @@ const __originalApply = apply
 apply = (ctx, config = {}) => {
   __trace({ event: 'apply', tools: typeof ctx.tools, subagents: typeof ctx.subagents, config })
   __originalApply(ctx, config)
-  const tool = ctx.tools.get?.('deep_research')
-  __trace({ event: 'registered', tool: tool?.name ?? null, hasOutputSchema: Boolean(tool?.output?.schema) })
+  let tool = null
+  let error = null
+  try { tool = ctx.tools.get('deep_research') } catch (caught) { error = String((caught && caught.message) || caught) }
+  const info = tool === null || tool === undefined ? null : {
+    name: tool.name ?? null,
+    execute: typeof tool.execute,
+    parametersType: tool.parameters?.type ?? null,
+    parameterProperties: tool.parameters?.properties ? Object.keys(tool.parameters.properties) : [],
+    parameterRequired: tool.parameters?.required ?? [],
+    outputType: tool.output?.schema?.type ?? null,
+    outputProperties: tool.output?.schema?.properties ? Object.keys(tool.output.schema.properties) : [],
+    outputRequired: tool.output?.schema?.required ?? [],
+    outputRender: typeof tool.output?.render,
+    hasOutputSchema: Boolean(tool.output?.schema),
+  }
+  let listed = null
+  try { listed = ctx.tools.getAll?.()?.map?.((entry) => entry?.name ?? entry) ?? null } catch { listed = null }
+  __trace({ event: 'registered', tool: info?.name ?? null, hasOutputSchema: Boolean(info?.hasOutputSchema), info, listed, error })
 }
 `
   fs.writeFileSync(path.join(INSTRUMENTED_DIR, 'src', 'index.js'), source + instrumentation)
@@ -743,11 +911,18 @@ async function check(id, title, run) {
 
 // ── Checks ──────────────────────────────────────────────────────────────────
 async function check1Preconditions() {
-  await check('1', 'preconditions: runtime, manifest, patch row identity, module exports', async () => {
+  await check('1', 'preconditions: runtime, install, manifest, patch row identity, module exports', async () => {
+    const runtime = state.runtime
+    ensure(runtime !== undefined, 'runtime was not resolved (set DSH_BIN / DSH_INSTALL_DIR or put `dsh` on PATH)')
+    assertRuntimeIsNotLegacy(runtime)
+
     const versionRun = await runCommand(DSH_BIN, ['--version'], { cwd: WORKSPACE, env: { ...process.env, DSH_HOME } })
     ensure(versionRun.code === 0, `dsh --version exited ${versionRun.code}: ${firstLines(versionRun.stderr)}`)
     const version = versionRun.stdout.trim()
-    ensure(version.startsWith('0.2.1'), `expected a 0.2.1 DSH runtime (target ${EXPECTED_DSH}), got ${JSON.stringify(version)}`)
+    ensure(version === EXPECTED_DSH, `expected the DSH ${EXPECTED_DSH} runtime (target), got ${JSON.stringify(version)} from ${DSH_BIN}`)
+    state.dshVersion = version
+    ensure(runtime.installVersion === version, `resolved install ${runtime.installDir} is @deepseek-ai/dsh@${runtime.installVersion}, but ${DSH_BIN} reports ${version}`)
+    ensure(runtime.appBootVersion === version, `the official reader @deepseek-ai/dsh-app-boot is ${runtime.appBootVersion} at ${runtime.appBootEntry}, but the runtime is ${version}`)
 
     const packagePath = path.join(WORKSPACE, 'package.json')
     ensure(existsFile(packagePath), `missing ${packagePath}`)
@@ -778,9 +953,10 @@ async function check1Preconditions() {
     const injectMatch = /export const inject\s*=\s*\[([^\]]*)\]/.exec(sourceText)
     ensure(injectMatch !== null && injectMatch[1].includes('tools') && injectMatch[1].includes('subagents'), 'inject does not declare tools + subagents')
 
+    const legacyText = runtime.legacy === null ? 'absent' : `${runtime.legacy.version} at ${runtime.legacy.dir} (detected, NOT used)`
     return {
-      evidence: `dsh ${version}; ${pkg.name}@${pkg.version}; main=${mainRelative} (${sourceText.length} bytes, exports name/inject/Config/apply, inject=[tools, subagents]); patch ${declaredPatch} inserts id ${PLUGIN_ID} -> ${PLUGIN_NAME}; engines.dsh=${JSON.stringify(pkg.engines?.dsh ?? null)}`,
-      detail: { version, packageVersion: pkg.version, mainRelative, engines: pkg.engines?.dsh ?? null },
+      evidence: `runtime ${DSH_BIN} -> dsh ${version}; install ${DSH_INSTALL_DIR} (@deepseek-ai/dsh@${runtime.installVersion}); official reader ${runtime.appBootEntry} (@deepseek-ai/dsh-app-boot@${runtime.appBootVersion}, same node_modules tree); legacy install: ${legacyText}; ${pkg.name}@${pkg.version}; main=${mainRelative} (${sourceText.length} chars, exports name/inject/Config/apply, inject=[tools, subagents]); patch ${declaredPatch} inserts id ${PLUGIN_ID} -> ${PLUGIN_NAME}; engines.dsh=${JSON.stringify(pkg.engines?.dsh ?? null)}`,
+      detail: { version, packageVersion: pkg.version, mainRelative, engines: pkg.engines?.dsh ?? null, runtime },
     }
   })
 }
@@ -835,12 +1011,18 @@ async function check3LinkPlugin() {
 }
 
 async function check4ComposedConfig() {
-  await check('4', '--dump-config composes exactly one active dsh-deep-research row + intact base web composition', async () => {
+  await check('4', '--dump-config composes exactly one active dsh-deep-research row + intact 0.4 base web composition', async () => {
     ensure(state.profileDir !== undefined, 'profile not installed (check 3 failed)')
     const run = await runDsh(['--profile', 'dr', '--dump-config'])
     fs.writeFileSync(ARTIFACTS.composedConfig, run.stdout)
     ensure(run.code === 0, `--dump-config exited ${run.code}: ${firstLines(run.stderr)}`)
-    ensure(!new RegExp(`skipped|incompatible`, 'i').test(run.stderr) || !run.stderr.includes(PLUGIN_NAME), `profile reported the bundle as skipped: ${firstLines(run.stderr)}`)
+
+    // engines.dsh is enforced at composition: an incompatible bundle is skipped
+    // ("skipping profile bundle ...") and an incompatible row is detached with
+    // disabled: true ("disabling profile plugin ..."). Both name the plugin.
+    const engineRange = JSON.parse(readText(path.join(WORKSPACE, 'package.json'))).engines?.dsh ?? null
+    const admissionDiagnostics = pluginAdmissionDiagnostics(run.stderr)
+    ensure(admissionDiagnostics.length === 0, `profile admission denied the plugin (engines.dsh ${JSON.stringify(engineRange)} vs runtime ${JSON.stringify(state.dshVersion ?? EXPECTED_DSH)}): ${admissionDiagnostics.join(' | ')}`)
 
     const rows = parseEntryRows(run.stdout)
     ensure(rows.length > 100, `composed config has only ${rows.length} root rows — composition looks broken`)
@@ -856,8 +1038,14 @@ async function check4ComposedConfig() {
     ensure(!disabled.conditional, `row ${PLUGIN_ID} has a conditional disabled expression (${disabled.value})`)
 
     const ids = new Set(rows.map((row) => row.id))
-    ensure(ids.has('workflow-ptc'), 'base composition is missing workflow-ptc (web profile did not compose)')
-    ensure(ids.has('tool-web'), 'base composition is missing tool-web (web profile did not compose)')
+    // DSH 0.3/0.4 removed the workflow engine rows (workflow-ptc/tool-workflow);
+    // the web composition still mounts the tool/web, subagent, skill and native
+    // tool-registry services our plugin depends on at the root.
+    const requiredBaseRows = ['tool-web', 'subagent', 'subagent-spawn-in-process', 'skill', 'tool-skill', 'tools', 'tool-registry-native']
+    const missingBaseRows = requiredBaseRows.filter((id) => !ids.has(id))
+    ensure(missingBaseRows.length === 0, `base 0.4 web composition is missing rows: ${missingBaseRows.join(', ')} (web profile did not compose)`)
+    const removedWorkflowRows = ['workflow-ptc', 'tool-workflow', 'workflow-engine'].filter((id) => ids.has(id))
+    ensure(removedWorkflowRows.length === 0, `composition still contains workflow rows removed in DSH 0.3+: ${removedWorkflowRows.join(', ')} (not a 0.4 composition)`)
 
     const initRows = parseEntryRows(state.initDump ?? '')
     ensure(initRows.length > 0, 'init dump from check 2 is unavailable; cannot prove the row came from the bundle patch')
@@ -865,8 +1053,8 @@ async function check4ComposedConfig() {
 
     const baseRows = initRows.length
     return {
-      evidence: `row id=${PLUGIN_ID} name=${PLUGIN_NAME} at root (single occurrence, no disabled); base rows workflow-ptc + tool-web present; ${rows.length} root rows after install vs ${baseRows} before (row inserted by the bundle patch); --dump-config exit 0`,
-      detail: { rowId: PLUGIN_ID, rowName: nameLine.trim(), disabled, rootRows: rows.length, beforeRows: baseRows, composedConfig: ARTIFACTS.composedConfig },
+      evidence: `row id=${PLUGIN_ID} name=${PLUGIN_NAME} at root (single occurrence, not disabled, no admission/denial diagnostic (engines.dsh ${JSON.stringify(engineRange)} accepts ${state.dshVersion ?? EXPECTED_DSH})); 0.4 base rows present: [${requiredBaseRows.join(', ')}]; removed workflow rows absent; ${rows.length} root rows after install vs ${baseRows} before (row inserted by the bundle patch); --dump-config exit 0`,
+      detail: { rowId: PLUGIN_ID, rowName: nameLine.trim(), disabled, rootRows: rows.length, beforeRows: baseRows, requiredBaseRows, removedWorkflowRows, admissionDiagnostics, engineRange, composedConfig: ARTIFACTS.composedConfig },
     }
   })
 }
@@ -911,11 +1099,12 @@ async function check5ConfigSchema() {
     const pluginDiagnostics = diagnostics.filter((diagnostic) => diagnostic.path === entry.path || String(diagnostic.message).includes(PLUGIN_ID) || String(diagnostic.message).includes(PLUGIN_NAME))
     ensure(!pluginDiagnostics.some((diagnostic) => diagnostic.level === 'error'), `plugin-attributable schema errors: ${diagLines(pluginDiagnostics).join(' | ')}`)
 
-    // DSH 0.2.1-rc.3 cannot schema-dump the shipped web template cleanly (exit 1,
-    // four upstream "unrecognized Loader tree carrier" errors at /187-/190). Run the
-    // pristine template through the same command to separate upstream noise from
-    // plugin-attributable problems instead of asserting an exit code the runtime
-    // cannot deliver even without our plugin.
+    // The running runtime cannot schema-dump its shipped web template cleanly:
+    // the untouched template reports its own upstream "unrecognized Loader tree
+    // carrier" errors and exits non-zero. Run the pristine template through the
+    // same command to separate upstream noise from plugin-attributable problems
+    // instead of asserting an exit code the runtime cannot deliver even without
+    // our plugin.
     assertSafeDir(BASELINE_HOME)
     fs.rmSync(BASELINE_HOME, { recursive: true, force: true })
     const baseline = await runDsh(['--profile', 'web', '--dump-config-schema'], { home: BASELINE_HOME, timeoutMs: 180_000 })
@@ -931,6 +1120,14 @@ async function check5ConfigSchema() {
     const baselineKeys = new Set(baselineDiagnostics.map(diagKey))
     const extraErrors = diagnostics.filter((diagnostic) => diagnostic.level === 'error' && !baselineKeys.has(diagKey(diagnostic)))
     ensure(extraErrors.length === 0, `schema errors not present on the pristine web template: ${diagLines(extraErrors).join(' | ')}`)
+    ensure(pluginAdmissionDiagnostics(run.stderr).length === 0, `schema dump reported admission diagnostics for the plugin: ${pluginAdmissionDiagnostics(run.stderr).join(' | ')}`)
+    state.schemaBaseline = {
+      exitCode: baseline.code,
+      diagnostics: baselineDiagnostics.length,
+      errors: baselineDiagnostics.filter((diagnostic) => diagnostic.level === 'error').map((diagnostic) => diagnostic.path ?? null),
+      warnings: baselineDiagnostics.filter((diagnostic) => diagnostic.level === 'warning').length,
+      identical: diagSignature(diagnostics) === diagSignature(baselineDiagnostics),
+    }
     if (run.code !== 0) {
       ensure(baseline.code !== 0, `schema dump exited ${run.code} although the pristine web template exits ${baseline.code}`)
       ensure(diagSignature(diagnostics) === diagSignature(baselineDiagnostics), `schema diagnostics differ from the pristine web template: ours=${clip(diagSignature(diagnostics), 300)} baseline=${clip(diagSignature(baselineDiagnostics), 300)}`)
@@ -945,6 +1142,9 @@ async function check5ConfigSchema() {
         exitCode: run.code,
         baselineExitCode: baseline.code,
         entry,
+        entryPath: entry.path,
+        entryStatus: entry.status,
+        baseline: state.schemaBaseline,
         properties: [...properties].sort(),
         defaults,
         upstreamDiagnostics: diagLines(baselineDiagnostics),
@@ -997,8 +1197,10 @@ async function check6aBootSmoke() {
       const logLines = log.split(/\r?\n/).filter((line) => line.trim().length > 0)
       const pluginLines = logLines.filter((line) => line.includes(PLUGIN_ID) || line.includes(PLUGIN_NAME))
       const registrationLine = pluginLines.find((line) => /registered deep_research tool/.test(line)) ?? null
-      const badPluginLines = pluginLines.filter((line) => /\b(?:error|warn|warning|fail(?:ed|ure)?|did not activate|pending|inactive)\b/i.test(line) && line !== registrationLine)
+      const badPluginLines = pluginLines.filter((line) => /\b(?:error|warn|warning|fail(?:ed|ure)?|did not activate|pending|inactive|skipping|disabling|incompatible)\b/i.test(line) && line !== registrationLine)
       ensure(badPluginLines.length === 0, `loader diagnostics name the plugin: ${badPluginLines.join(' | ')}`)
+      const admissionLines = pluginAdmissionDiagnostics(log)
+      ensure(admissionLines.length === 0, `profile admission denied the plugin: ${admissionLines.join(' | ')}`)
       const hardErrors = logLines.filter((line) => /^dsh: error\b|^error:/.test(line))
       ensure(hardErrors.length === 0, `web boot printed error lines: ${hardErrors.join(' | ')}`)
 
@@ -1019,7 +1221,7 @@ async function check6aBootSmoke() {
         logPath: ARTIFACTS.bootLog,
       }
       return {
-        evidence: `listened on 127.0.0.1:${port} in ${ready.ms}ms (first answer HTTP ${ready.status} = auth fence); ?token= -> ${tokenResponse.status}; authenticated / -> ${uiResponse.status} (${uiResponse.body.length} bytes HTML); ${pluginLines.length} log line(s) mention the plugin${registrationLine === null ? ' (no info registration line is printed by the web boot logger)' : ` incl. "${clip(registrationLine, 200)}"`}; no loader error/warn/pending names the plugin; SIGTERM -> ${stop.code === null ? `signal ${stop.signal}` : `exit ${stop.code}`} after ${stop.ms}ms`,
+        evidence: `listened on 127.0.0.1:${port} in ${ready.ms}ms (first answer HTTP ${ready.status} = auth fence); ?token= -> ${tokenResponse.status}; authenticated / -> ${uiResponse.status} (${uiResponse.body.length} bytes HTML); ${pluginLines.length} log line(s) mention the plugin${registrationLine === null ? ' (no info registration line is printed by the web boot logger)' : ` incl. "${clip(registrationLine, 200)}"`}; no loader error/warn/pending/admission diagnostic names the plugin; SIGTERM -> ${stop.code === null ? `signal ${stop.signal}` : `exit ${stop.code}`} after ${stop.ms}ms`,
         detail: { port, startedInMs: ready.ms, logLines: logLines.length, pluginLogLines: pluginLines, registrationLine, shutdown: stop, logPath: ARTIFACTS.bootLog },
       }
     } finally {
@@ -1059,6 +1261,7 @@ async function check6bActivationControl() {
       ensure(log.includes(PLUGIN_ID) || log.includes(PLUGIN_NAME), `startup diagnostic does not name the plugin: ${firstLines(log, 4)}`)
       ensure(/maxParallel must be a positive integer/.test(log), `plugin's own apply() validation error did not surface: ${firstLines(log, 4)}`)
       ensure(/src\/index\.js|resolveSettings|positiveInt/.test(log), 'diagnostic stack does not point into src/index.js apply/resolveSettings')
+      ensure(pluginAdmissionDiagnostics(log).length === 0, `control boot reported an admission denial instead of an apply() failure: ${pluginAdmissionDiagnostics(log).join(' | ')}`)
       const stop = await terminateDsh(server)
       ensure(stop.exited, `control boot did not exit within ${STOP_TIMEOUT_MS}ms of SIGTERM (forced=${stop.forced})`)
 
@@ -1122,15 +1325,35 @@ async function check6cApplyRegistration() {
       ensure(config.maxTotalAgents === 32, `apply() received maxTotalAgents=${JSON.stringify(config.maxTotalAgents)}; expected schemastery default 32`)
 
       ensure(registeredEvent !== undefined, 'instrumented copy recorded no registered event after ctx.tools.register()')
-      ensure(registeredEvent.tool === 'deep_research', `ctx.tools.get('deep_research') resolved to ${JSON.stringify(registeredEvent.tool)} after registration`)
-      ensure(registeredEvent.hasOutputSchema === true, 'registered deep_research tool has no output schema')
+      ensure(registeredEvent.error === null || registeredEvent.error === undefined, `ctx.tools.get('deep_research') threw after registration: ${registeredEvent.error}`)
+      const toolInfo = registeredEvent.info ?? {}
+      ensure(registeredEvent.tool === 'deep_research' && toolInfo.name === 'deep_research', `ctx.tools.get('deep_research') resolved to ${JSON.stringify(registeredEvent.tool)} after registration`)
+      ensure(registeredEvent.hasOutputSchema === true && toolInfo.hasOutputSchema === true, 'registered deep_research tool has no output schema')
+      ensure(toolInfo.execute === 'function', `registered tool execute is ${JSON.stringify(toolInfo.execute)}, expected "function"`)
+      // Compiled definition: defineTool() must have converted the 0.4 schema DSL
+      // into JSON Schema for parameters and output at registration time.
+      ensure(toolInfo.parametersType === 'object', `compiled parameter schema type is ${JSON.stringify(toolInfo.parametersType)}, expected "object"`)
+      for (const field of ['topic', 'purpose', 'questions', 'depth', 'synthesize', 'review']) {
+        ensure(Array.isArray(toolInfo.parameterProperties) && toolInfo.parameterProperties.includes(field), `compiled parameter schema lacks ${field}: [${(toolInfo.parameterProperties ?? []).join(', ')}]`)
+      }
+      ensure(Array.isArray(toolInfo.parameterRequired) && toolInfo.parameterRequired.length === 1 && toolInfo.parameterRequired[0] === 'topic', `compiled parameter schema requires ${JSON.stringify(toolInfo.parameterRequired)}, expected ["topic"]`)
+      ensure(toolInfo.outputType === 'object', `compiled output schema type is ${JSON.stringify(toolInfo.outputType)}, expected "object"`)
+      for (const field of ['ok', 'report', 'review', 'rounds', 'subquestions', 'completed', 'failed', 'skipped']) {
+        ensure(Array.isArray(toolInfo.outputProperties) && toolInfo.outputProperties.includes(field), `compiled output schema lacks ${field}: [${(toolInfo.outputProperties ?? []).join(', ')}]`)
+      }
+      ensure(Array.isArray(toolInfo.outputRequired) && toolInfo.outputRequired.includes('ok') && toolInfo.outputRequired.includes('report'), `compiled output schema requires ${JSON.stringify(toolInfo.outputRequired)}, expected ["ok","report"]`)
+      ensure(toolInfo.outputRender === 'function', `compiled output render is ${JSON.stringify(toolInfo.outputRender)}, expected "function"`)
+      if (Array.isArray(registeredEvent.listed)) {
+        ensure(registeredEvent.listed.includes('deep_research'), `ctx.tools.getAll() lists ${JSON.stringify(registeredEvent.listed)}, expected it to include "deep_research"`)
+      }
 
       const boot = await waitForLog(server, (text) => /[?&]token=[A-Za-z0-9_-]+/.test(text))
       const log = boot.log
       const badLines = log
         .split(/\r?\n/)
-        .filter((line) => (line.includes(PLUGIN_ID) || line.includes(PLUGIN_NAME)) && /\b(?:error|warn|warning|fail(?:ed|ure)?|did not activate|pending|inactive)\b/i.test(line))
+        .filter((line) => (line.includes(PLUGIN_ID) || line.includes(PLUGIN_NAME)) && /\b(?:error|warn|warning|fail(?:ed|ure)?|did not activate|pending|inactive|skipping|disabling|incompatible)\b/i.test(line))
       ensure(badLines.length === 0, `loader diagnostics name the plugin: ${badLines.join(' | ')}`)
+      ensure(pluginAdmissionDiagnostics(log).length === 0, `profile admission denied the instrumented plugin: ${pluginAdmissionDiagnostics(log).join(' | ')}`)
 
       const stop = await terminateDsh(server)
       ensure(stop.exited, `instrumented web process did not exit within ${STOP_TIMEOUT_MS}ms of SIGTERM (forced=${stop.forced})`)
@@ -1144,6 +1367,7 @@ async function check6cApplyRegistration() {
         events,
         applyEvent,
         registeredEvent,
+        toolInfo,
         shutdown: stop,
         deliverableUntouched: true,
         deliverableSha256: deliverableHashBefore,
@@ -1151,8 +1375,8 @@ async function check6cApplyRegistration() {
         logPath: ARTIFACTS.instrumentedLog,
       }
       return {
-        evidence: `instrumented copy booted in scratch profile ${INSTRUMENTED_PROFILE} on 127.0.0.1:${port} (ready in ${ready.ms}ms): trace recorded apply {tools:"object", subagents:"object", config:{childProvider:"spawn", maxParallel:4, maxTotalAgents:32}} then registered {tool:"deep_research", hasOutputSchema:true} from ctx.tools.get(); no loader diagnostic names the plugin; deliverable src/index.js sha256 ${deliverableHashBefore.slice(0, 16)}… unchanged`,
-        detail: { port, readyMs: ready.ms, applyEvent, registeredEvent, shutdown: stop, tracePath: built.tracePath, logPath: ARTIFACTS.instrumentedLog, deliverableSha256: deliverableHashBefore },
+        evidence: `instrumented copy booted in scratch profile ${INSTRUMENTED_PROFILE} on 127.0.0.1:${port} (ready in ${ready.ms}ms): trace recorded apply {tools:"object", subagents:"object", config:{childProvider:"spawn", maxParallel:4, maxTotalAgents:32}} then registered via ctx.tools.get('deep_research') {execute:"function", parameters: [${(toolInfo.parameterProperties ?? []).join(', ')}] required ${JSON.stringify(toolInfo.parameterRequired)}, output: [${(toolInfo.outputProperties ?? []).join(', ')}] required ${JSON.stringify(toolInfo.outputRequired)}, render:"function"} — defineTool compiled the schema under the running dsh-tools at boot; no loader/admission diagnostic names the plugin; deliverable src/index.js sha256 ${deliverableHashBefore.slice(0, 16)}… unchanged`,
+        detail: { port, readyMs: ready.ms, applyEvent, registeredEvent, toolInfo, shutdown: stop, tracePath: built.tracePath, logPath: ARTIFACTS.instrumentedLog, deliverableSha256: deliverableHashBefore },
       }
     } finally {
       if (server.child.exitCode === null && server.child.signalCode === null) {
@@ -1257,8 +1481,10 @@ async function check7DisplayMetadataAndPublish() {
     // ── (c) manifest version, runtime engine range, patch row identity
     ensure(pkg.dsh?.manifestVersion === 1, `dsh.manifestVersion is ${JSON.stringify(pkg.dsh?.manifestVersion)}, expected 1`)
     ensure(typeof pkg.engines?.dsh === 'string' && pkg.engines.dsh.trim().length > 0, 'engines.dsh is missing')
-    const runtimeVersion = state.dshVersion ?? EXPECTED_DSH
+    const runtimeVersion = state.dshVersion ?? state.runtime?.installVersion ?? EXPECTED_DSH
     ensure(satisfiesRange(runtimeVersion, pkg.engines.dsh), `engines.dsh ${JSON.stringify(pkg.engines.dsh)} does not accept the installed runtime ${JSON.stringify(runtimeVersion)}`)
+    ensure(typeof pkg.engines?.node === 'string' && pkg.engines.node.trim().length > 0, 'engines.node is missing')
+    ensure(satisfiesRange(process.version, pkg.engines.node), `engines.node ${JSON.stringify(pkg.engines.node)} does not accept the running node ${process.version}`)
     const patchRow = patchRowName(readText(path.join(WORKSPACE, 'cordis.patch.yml')))
     ensure(patchRow === pkg.name, `patch row name ${JSON.stringify(patchRow)} does not equal the package name ${JSON.stringify(pkg.name)}`)
 
@@ -1281,6 +1507,8 @@ async function check7DisplayMetadataAndPublish() {
       forbidden: forbiddenPacked,
       manifestVersion: pkg.dsh.manifestVersion,
       enginesDsh: pkg.engines.dsh,
+      enginesNode: pkg.engines.node,
+      nodeVersion: process.version,
       runtimeVersion,
       patchRowName: patchRow,
       publishConfigAccess: pkg.publishConfig?.access ?? null,
@@ -1288,7 +1516,7 @@ async function check7DisplayMetadataAndPublish() {
     state.displayMetadata = displayMetadata
     state.publishSurface = publishSurface
     return {
-      evidence: `official readPluginMeta (installed dsh-app-boot ${appBootVersion}, parent URL profiles/dr/package.json): title en=${JSON.stringify(meta.title.en)} zh=${JSON.stringify(meta.title.zh)}; en/zh descriptions match locale files; icon ${iconPrefix}… decodes to assets/icon.svg (${decodedIcon.length} bytes, <svg>); 4/4 resources (/locale/en.json /locale/zh.json /icon /cordis.patch.yml) resolve inside the package root; npm pack --dry-run ships ${packedFiles.length} files (required ${PACK_REQUIRED_FILES.length}/${PACK_REQUIRED_FILES.length} + ${docsPacked.length} docs, zero node_modules/_verify/_ref/test/scripts); dsh.manifestVersion=1; engines.dsh ${JSON.stringify(pkg.engines.dsh)} accepts ${runtimeVersion}; patch row name = ${patchRow}`,
+      evidence: `official readPluginMeta from the install-derived @deepseek-ai/dsh-app-boot@${appBootVersion} (${APP_BOOT_ENTRY}, parent URL profiles/dr/package.json): title en=${JSON.stringify(meta.title.en)} zh=${JSON.stringify(meta.title.zh)}; en/zh descriptions match locale files; icon ${iconPrefix}… decodes to assets/icon.svg (${decodedIcon.length} bytes, <svg>); 4/4 resources (/locale/en.json /locale/zh.json /icon /cordis.patch.yml) resolve inside the package root; npm pack --dry-run ships ${packedFiles.length} files (required ${PACK_REQUIRED_FILES.length}/${PACK_REQUIRED_FILES.length} + ${docsPacked.length} docs, zero node_modules/_verify/_ref/test/scripts/dsh-java-vue); dsh.manifestVersion=1; engines.dsh ${JSON.stringify(pkg.engines.dsh)} accepts ${runtimeVersion}; engines.node ${JSON.stringify(pkg.engines.node)} accepts ${process.version}; patch row name = ${patchRow}`,
       detail: {
         appBoot: { entry: APP_BOOT_ENTRY, version: appBootVersion },
         parentUrl: profileManifestUrl,
@@ -1302,7 +1530,7 @@ async function check7DisplayMetadataAndPublish() {
           forbidden: forbiddenPacked,
           npmPackJson: ARTIFACTS.npmPackJson,
         },
-        manifest: { name: pkg.name, version: pkg.version, manifestVersion: pkg.dsh.manifestVersion, enginesDsh: pkg.engines.dsh, runtimeVersion, patchRowName: patchRow, publishConfigAccess: pkg.publishConfig?.access ?? null },
+        manifest: { name: pkg.name, version: pkg.version, manifestVersion: pkg.dsh.manifestVersion, enginesDsh: pkg.engines.dsh, enginesNode: pkg.engines.node, nodeVersion: process.version, runtimeVersion, patchRowName: patchRow, publishConfigAccess: pkg.publishConfig?.access ?? null },
       },
     }
   })
@@ -1318,7 +1546,7 @@ function buildReport(extra) {
     ok,
     reproduce: 'node scripts/verify-profile.mjs',
     workspace: WORKSPACE,
-    dsh: { bin: DSH_BIN, expectedVersion: EXPECTED_DSH, version: state.dshVersion ?? null },
+    dsh: { bin: DSH_BIN, expectedVersion: EXPECTED_DSH, version: state.dshVersion ?? null, installDir: DSH_INSTALL_DIR, installVersion: state.runtime?.installVersion ?? null, appBootEntry: APP_BOOT_ENTRY, appBootVersion: state.runtime?.appBootVersion ?? null, legacyInstall: state.runtime?.legacy ?? null },
     scratchHome: DSH_HOME,
     realHomeTouched: false,
     checks,
@@ -1342,7 +1570,9 @@ function renderMarkdown(report) {
   lines.push(`**Overall verdict: ${report.ok ? 'PASS' : 'FAIL'}** (${report.summary.passed}/${report.summary.total} checks passed)`)
   lines.push('')
   lines.push(`- Generated: ${report.generatedAt}`)
-  lines.push(`- DSH: \`${report.dsh.bin}\` version \`${report.dsh.version ?? 'unknown'}\` (target \`${report.dsh.expectedVersion}\`)`)
+  lines.push(`- DSH: \`${report.dsh.bin}\` version \`${report.dsh.version ?? 'unknown'}\` (target \`${report.dsh.expectedVersion}\`); install \`${report.dsh.installDir ?? 'unknown'}\` (@deepseek-ai/dsh@${report.dsh.installVersion ?? 'unknown'})`)
+  lines.push(`- Official reader: \`${report.dsh.appBootEntry ?? 'unknown'}\` (@deepseek-ai/dsh-app-boot@${report.dsh.appBootVersion ?? 'unknown'}), resolved from the same install tree`)
+  if (report.dsh.legacyInstall) lines.push(`- Legacy install \`${report.dsh.legacyInstall.dir}\` (${report.dsh.legacyInstall.version}) detected and **not used**`)
   lines.push(`- Scratch home: \`${report.scratchHome}\` — inside the workspace; the real \`~/.dsh\` was never touched`)
   lines.push(`- Reproduce: \`${report.reproduce}\` (no model calls, no credentials, no network)`)
   lines.push('')
@@ -1386,7 +1616,7 @@ function renderMarkdown(report) {
     lines.push('')
     const surface = report.publishSurface
     lines.push(`- npm pack --dry-run: **${surface.packEntryCount} files**, required ${surface.requiredPresent.length}/${surface.requiredPresent.length} present, ${surface.docsPacked.length} docs file(s), forbidden paths: ${surface.forbidden.length === 0 ? 'none' : `**${surface.forbidden.join(', ')}**`}.`)
-    lines.push(`- Manifest: \`dsh.manifestVersion=${surface.manifestVersion}\`; \`engines.dsh=${surface.enginesDsh}\` accepts \`${surface.runtimeVersion}\`; patch row name \`${surface.patchRowName}\`; publishConfig.access \`${surface.publishConfigAccess}\`.`)
+    lines.push(`- Manifest: \`dsh.manifestVersion=${surface.manifestVersion}\`; \`engines.dsh=${surface.enginesDsh}\` accepts \`${surface.runtimeVersion}\`; \`engines.node=${surface.enginesNode}\` accepts \`${surface.nodeVersion}\`; patch row name \`${surface.patchRowName}\`; publishConfig.access \`${surface.publishConfigAccess}\`.`)
     lines.push(`- Resources resolved inside the package root: ${report.checks.find((entry) => entry.id === '7')?.detail?.resources?.map((resource) => `\`${resource.packageRelative}\``).join(', ') ?? '(see JSON)'}.`)
   }
   lines.push('')
@@ -1435,7 +1665,10 @@ function writeReports(extra) {
 async function main() {
   fs.mkdirSync(VERIFY_DIR, { recursive: true })
   console.log('dsh-deep-research — profile-level install/load verification')
-  console.log(`runtime: ${DSH_BIN}   scratch DSH_HOME: ${DSH_HOME}`)
+  const runtime = resolveRuntime()
+  console.log(`runtime: ${DSH_BIN} -> @deepseek-ai/dsh@${runtime.installVersion} (install ${DSH_INSTALL_DIR})`)
+  console.log(`reader:  ${APP_BOOT_ENTRY} (@deepseek-ai/dsh-app-boot@${runtime.appBootVersion})`)
+  console.log(`scratch DSH_HOME: ${DSH_HOME}`)
   console.log('')
 
   state.dshVersion = (await runCommand(DSH_BIN, ['--version'], { cwd: WORKSPACE, env: { ...process.env, DSH_HOME } })).stdout.trim() || null
@@ -1465,24 +1698,27 @@ async function main() {
     investigation: {
       finding: [
         'The valid web boot log prints only the authenticated `dsh web: <url>?token=…` line. Info-level plugin logs are not surfaced by the web boot logger (boot collects only warn/error startup diagnostics and the base composition registers no console logger exporter), so `ctx.logger.info("... registered deep_research tool ...")` never reaches stdout/stderr. "No warning" alone therefore does not prove apply() ran.',
-        'Check 6c resolves this positively: a throwaway instrumented copy of the module (in `_verify/instrumented`, deliverable sha256-verified untouched) appends trace events at apply() entry and immediately after registration. A real profile boot recorded `{"event":"apply","tools":"object","subagents":"object","config":{"childProvider":"spawn","maxParallel":4,"maxTotalAgents":32}}` and `{"event":"registered","tool":"deep_research","hasOutputSchema":true}` — the loader imported the ESM module, satisfied inject [tools, subagents], applied schemastery Config defaults, and `deep_research` is resolvable through `ctx.tools` at boot.',
+        'Check 6c resolves this positively: a throwaway instrumented copy of the module (in `_verify/instrumented`, deliverable sha256-verified untouched) appends trace events at apply() entry and immediately after registration. A real profile boot recorded `{"event":"apply","tools":"object","subagents":"object","config":{"childProvider":"spawn","maxParallel":4,"maxTotalAgents":32}}` and a registered event whose `tool` is `deep_research` with the compiled definition (`execute:"function"`, parameter schema properties/required, output schema properties/required and `render:"function"`) resolved through `ctx.tools.get` — the loader imported the ESM module, satisfied inject [tools, subagents], applied schemastery Config defaults, compiled the defineTool schema under the running @deepseek-ai/dsh-tools, and the tool is resolvable at boot.',
         'The absence of a diagnostic in the uninstrumented boot is also meaningful because the loader startup audit names failing plugins: the 6b control with an invalid config printed `dsh: warning: 1 entry did not activate` + `dsh-deep-research (@shmming/dsh-deep-research): Error: dsh-deep-research: maxParallel must be a positive integer` from `src/index.js` apply()/resolveSettings.',
+        'Admission: the launcher enforces engines.dsh at composition. A negative probe with a throwaway copy declaring `^0.5.0` produced `dsh: skipping profile bundle "@shmming/dsh-deep-research": … incompatible with dsh 0.4.0-rc.2`, and the plugin row disappeared; the real run has no such diagnostic and exactly one active row, so the declared `engines.dsh` range is admitted by the running runtime.',
         'HTTP: `/` is token/cookie fenced (401 without token; `/?token=…` → 303 + auth cookie; authenticated `/` → 200 HTML). `GET /api/*` returns 404: `/api` is the Typert RPC/WebSocket gateway (`/api/remote.mux`), not a REST surface, so no HTTP endpoint exposes the registered tool registry without a client RPC handshake.',
-        'Registration proof therefore is: (a) check 6c traces apply/registration during a real profile boot; (b) check 5 imports the module in the composed profile and projects its Config schema; (c) checks 4/6a prove the composed tree settles with the row active and no diagnostic naming it; (d) unit tests exercise defineTool registration against the real installed package.',
+        'Registration proof therefore is: (a) check 6c traces apply/registration and the compiled tool definition during a real profile boot; (b) check 5 imports the module in the composed profile and projects its Config schema; (c) checks 4/6a prove the composed tree settles with the row active and no diagnostic naming it; (d) unit tests exercise defineTool registration against the real installed package.',
       ],
       httpProbes: [
         'first `GET /` before auth: HTTP 401 (auth fence)',
         '`GET /?token=<printed token>`: HTTP 303 + Set-Cookie auth cookie',
-        'authenticated `GET /`: HTTP 200, HTML document (~38 KB)',
+        `authenticated \`GET /\`: HTTP ${state.boot?.authenticatedStatus ?? 200}, HTML document (${state.boot?.authenticatedBytes ?? 'n/a'} bytes)`,
         '`GET /api/plugins|/api/tools|/api/health|/api/status|/api/meta|/api/inventory`: HTTP 404 (RPC gateway, no REST tool inventory)',
       ],
     },
     notes: [
-      'Boot command is `dsh --profile dr --port <free> --no-open` (a positional `web` after `--profile dr` is treated as an app argument and rejected by the web app with "error: too many arguments. Expected 0 arguments but got 1: web.").',
-      'Check 5 does not assert exit code 0: DSH 0.2.1-rc.3 `--dump-config-schema` already exits 1 on the untouched shipped web template (four upstream "unrecognized Loader tree carrier" errors at /187-/190). The plugin run\'s diagnostics are byte-identical to that baseline and our schema entry is status "schema", so the check asserts the plugin-attributable evidence instead.',
-      'Check 6b boots the same profile with an intentionally invalid plugin config via a `--patch` argv overlay (never written into the installed profile) solely to prove apply() runs; its "failure" is expected and does not mean the plugin is broken.',
-      'Check 6c boots a separate scratch profile (`dri`) that links a throwaway instrumented copy of the module under `_verify/instrumented`; the deliverable `src/index.js` is sha256-verified unchanged before and after.',
-      'Check 7 imports the official plugin-metadata reader from the DSH installation itself (`/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js`, imported by absolute file URL) and resolves the plugin from the scratch profile manifest URL `_verify/home/profiles/dr/package.json`, so the display metadata is read exactly as DSH reads it. `npm pack --dry-run --json --ignore-scripts` runs offline with `npm_config_cache` redirected into `_verify/npm-cache` (the real home is read-only); no tarball is written.',
+      `Runtime is resolved, not hardcoded: launcher \`${DSH_BIN}\` (from ${process.env.DSH_BIN ? 'DSH_BIN' : 'PATH'}), install \`${DSH_INSTALL_DIR}\` (from ${process.env.DSH_INSTALL_DIR ? 'DSH_INSTALL_DIR' : 'the launcher package.json'}), official reader \`${APP_BOOT_ENTRY}\` from the same node_modules tree (version cross-checked = ${state.runtime?.appBootVersion}). ${state.runtime?.legacy ? `Legacy install \`${state.runtime.legacy.dir}\` (${state.runtime.legacy.version}) was detected and refused by check 1.` : 'No legacy install was present.'}`,
+      'Boot command is `dsh --profile dr --port <free> --no-open` (a positional `web` after `--profile dr` is treated as an app argument and rejected by the web app). DSH 0.4 keeps the token/cookie fence: 401 before auth, `/?token=…` → 303 + cookie, authenticated `/` → 200 HTML.',
+      `Check 5 does not assert exit code 0: the running DSH ${EXPECTED_DSH} \`--dump-config-schema\` already exits ${state.schemaBaseline?.exitCode ?? 'non-zero'} on the untouched shipped web template (${state.schemaBaseline?.diagnostics ?? '?'} upstream diagnostics: ${(state.schemaBaseline?.errors ?? []).length} "unrecognized Loader tree carrier" errors at ${(state.schemaBaseline?.errors ?? []).join(', ')} and ${state.schemaBaseline?.warnings ?? '?'} warnings). The plugin run's diagnostics are byte-identical to that baseline (${state.schemaBaseline?.identical ?? '?'}) and our schema entry is status "schema", so the check asserts the plugin-attributable evidence instead.`,
+      'DSH 0.4 removed the workflow engine rows, so check 4 asserts the rows the web composition still ships (tool-web, subagent, subagent-spawn-in-process, skill, tool-skill, tools, tool-registry-native) and that workflow-ptc/tool-workflow/workflow-engine are absent; it also asserts no admission diagnostic names the plugin, because DSH 0.4 enforces engines.dsh at composition (a denied bundle prints `skipping profile bundle ...` and contributes no row).',
+      'Check 6b boots the same profile with an intentionally invalid plugin config via a `--patch` argv overlay (never written into the installed profile) solely to prove apply() runs; its "failure" is expected and does not mean the plugin is broken. The captured 0.4 wording is `dsh: warning: 1 entry did not activate` plus the plugin error and a stack into src/index.js.',
+      'Check 6c boots a separate scratch profile (`dri`) that links a throwaway instrumented copy of the module under `_verify/instrumented`; the deliverable `src/index.js` is sha256-verified unchanged before and after. The trace captures the compiled defineTool definition (parameter/output JSON-Schema properties and required lists) under the running @deepseek-ai/dsh-tools at boot.',
+      `Check 7 resolves the official plugin-metadata reader from the running install (\`${APP_BOOT_ENTRY}\`, imported by absolute file URL) and resolves the plugin from the scratch profile manifest URL \`_verify/home/profiles/dr/package.json\`, so the display metadata is read exactly as DSH reads it. \`npm pack --dry-run --json --ignore-scripts\` runs offline with \`npm_config_cache\` redirected into \`_verify/npm-cache\` (the real home is read-only); no tarball is written.`,
       `Before each boot the script clears stale cross-process writer locks/atomic temp files from its own scratch home (${(state.clearedLocks ?? []).length === 0 ? 'none found this run' : `removed: ${(state.clearedLocks ?? []).join(', ')}`}). DSH records lock-holder PIDs in \`.lock\` siblings; a lock left by an aborted boot is waited out rather than taken over, which leaves the loader unsettled (host webserver listening with a bare 404 and no printed URL). The scratch home has no other writers, so this cannot race anything.`,
     ],
   }
